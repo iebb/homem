@@ -1,0 +1,252 @@
+{
+  "app": "Homem",
+  "appID": "6812852139",
+  "version": "1.2",
+  "build": "120",
+  "date": "2026-11-01",
+  "timezone": "Asia/Singapore",
+  "releaseType": "AFTER_APPROVAL",
+  "status": "WAITING_FOR_REVIEW",
+  "sourceCommit": "ea13fe23c1d397125ad9e5972c1985062e8a008f",
+  "testFlightRecord": "testflight-1.2.json",
+  "changes": [
+    "Resource usage is collapsed by default in agent cards and workspace headers.",
+    "A fixed-size chart button opens CPU, memory, and disk usage in a native popover.",
+    "Metrics fetches and the 30-second refresh loop run only while the popover is visible.",
+    "Tool shortcut positions no longer depend on metric availability or the width of loaded values."
+  ],
+  "distributionNotes": [
+    "Submitted the existing three TestFlight builds to App Review, without rebuilding.",
+    "Automatic public release after Apple approval; submission is not confirmation that 1.2 is live.",
+    "Existing approved store descriptions, keywords, screenshots and review information inherited from version 1.1.",
+    "Four localized release notes updated; native macOS uses a maintenance-only note."
+  ],
+  "validation": {
+    "existingUIResults": {
+      "iPhoneUI": "PASSED",
+      "iPadUI": "PASSED",
+      "visionOSUI": "PASSED",
+      "localizationStrings": 741,
+      "archiveVersionsVerified": [
+        "IOS 1.2 (120)",
+        "VISION_OS 1.2 (120)",
+        "MAC_OS 1.2 (120)"
+      ],
+      "uiAssertions": [
+        "No metrics request before the user opens details",
+        "Loaded CPU, memory, and storage values are accessible",
+        "Terminal and Desktop retain their original frames after details close",
+        "Terminal remains tappable and opens normally"
+      ],
+      "resultBundles": {
+        "iPhone": "build/Logs/Test/Test-Homem-2026.10.26_17-04-55-+0800.xcresult",
+        "iPad": "build/Logs/Test/Test-Homem-2026.10.26_17-06-46-+0800.xcresult",
+        "visionOS": "build-vision-ui/Logs/Test/Test-HomemVision-2026.10.26_17-10-10-+0800.xcresult"
+      },
+      "testFlightGroupMembership": "All three build IDs verified in Homem Internal"
+    },
+    "screenshotCount": 64,
+    "metadataReadback": "PASSED",
+    "buildAndReleaseTypeReadback": "PASSED",
+    "submissionAndVersionStateReadback": "PASSED"
+  },
+  "versions": [
+    {
+      "platform": "MAC_OS",
+      "versionID": "50024fbf-3fcf-4449-b61f-bf1d7fac8737",
+      "buildID": "ae269114-ceb4-45ca-b945-5e748b2efad6",
+      "build": "120",
+      "processingState": "VALID",
+      "versionState": "WAITING_FOR_REVIEW",
+      "releaseType": "AFTER_APPROVAL",
+      "submissionID": "bf17ed8b-225a-4357-a6b6-d7b760da9e44",
+      "submissionState": "WAITING_FOR_REVIEW",
+      "submittedDate": "2026-10-31T17:06:15.536Z",
+      "locales": [
+        {
+          "locale": "en-US",
+          "whatsNew": "Maintenance update for Mac."
+        },
+        {
+          "locale": "ja",
+          "whatsNew": "Mac 版のメンテナンスアップデート。"
+        },
+        {
+          "locale": "zh-Hans",
+          "whatsNew": "Mac 版维护更新。"
+        },
+        {
+          "locale": "es-ES",
+          "whatsNew": "Actualización de mantenimiento para Mac."
+        }
+      ],
+      "screenshots": [
+        {
+          "locale": "en-US",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_DESKTOP"
+          ]
+        },
+        {
+          "locale": "ja",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_DESKTOP"
+          ]
+        },
+        {
+          "locale": "zh-Hans",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_DESKTOP"
+          ]
+        },
+        {
+          "locale": "es-ES",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_DESKTOP"
+          ]
+        }
+      ]
+    },
+    {
+      "platform": "IOS",
+      "versionID": "c774dd36-a147-4d04-a656-7025645e0487",
+      "buildID": "7ee0dd04-b64c-445e-9835-37ba962aea4c",
+      "build": "120",
+      "processingState": "VALID",
+      "versionState": "WAITING_FOR_REVIEW",
+      "releaseType": "AFTER_APPROVAL",
+      "submissionID": "59894f12-971b-40dc-8a4e-d464f57b07bf",
+      "submissionState": "WAITING_FOR_REVIEW",
+      "submittedDate": "2026-10-31T17:06:25.591Z",
+      "locales": [
+        {
+          "locale": "es-ES",
+          "whatsNew": "El uso de CPU, memoria y disco permanece contraído hasta que lo abras. Los accesos al escritorio y la terminal mantienen su posición al cargar los datos. El uso de recursos solo se actualiza mientras los detalles están abiertos."
+        },
+        {
+          "locale": "ja",
+          "whatsNew": "CPU・メモリ・ディスクの使用量は、タップしたときだけ表示されるようになりました。データの読み込みでデスクトップやターミナルのショートカットが移動しなくなり、使用量は詳細を開いている間だけ更新されます。"
+        },
+        {
+          "locale": "zh-Hans",
+          "whatsNew": "CPU、内存和磁盘用量默认收起，点击后再查看。资源数据加载时，桌面和终端快捷入口保持原位。仅在打开用量详情时刷新资源数据。"
+        },
+        {
+          "locale": "en-US",
+          "whatsNew": "CPU, memory, and disk usage now stay collapsed until you open them. Desktop and Terminal shortcuts keep their positions as resource data loads. Resource usage refreshes only while its details are open."
+        }
+      ],
+      "screenshots": [
+        {
+          "locale": "es-ES",
+          "count": 8,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_IPAD_PRO_3GEN_129",
+            "APP_IPHONE_67"
+          ]
+        },
+        {
+          "locale": "ja",
+          "count": 8,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_IPHONE_67",
+            "APP_IPAD_PRO_3GEN_129"
+          ]
+        },
+        {
+          "locale": "zh-Hans",
+          "count": 8,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_IPHONE_67",
+            "APP_IPAD_PRO_3GEN_129"
+          ]
+        },
+        {
+          "locale": "en-US",
+          "count": 8,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_IPHONE_67",
+            "APP_IPAD_PRO_3GEN_129"
+          ]
+        }
+      ]
+    },
+    {
+      "platform": "VISION_OS",
+      "versionID": "92bccd0b-af86-4cf0-b41e-f92f461dc389",
+      "buildID": "4b28600f-a7e0-4a6e-abcd-0dece8ab833d",
+      "build": "120",
+      "processingState": "VALID",
+      "versionState": "WAITING_FOR_REVIEW",
+      "releaseType": "AFTER_APPROVAL",
+      "submissionID": "a9ce4872-887a-4eb4-a8c3-ed7f35672856",
+      "submissionState": "WAITING_FOR_REVIEW",
+      "submittedDate": "2026-10-31T17:06:36.931Z",
+      "locales": [
+        {
+          "locale": "en-US",
+          "whatsNew": "CPU, memory, and disk usage now stay collapsed until you open them. Desktop and Terminal shortcuts keep their positions as resource data loads. Resource usage refreshes only while its details are open."
+        },
+        {
+          "locale": "ja",
+          "whatsNew": "CPU・メモリ・ディスクの使用量は、タップしたときだけ表示されるようになりました。データの読み込みでデスクトップやターミナルのショートカットが移動しなくなり、使用量は詳細を開いている間だけ更新されます。"
+        },
+        {
+          "locale": "es-ES",
+          "whatsNew": "El uso de CPU, memoria y disco permanece contraído hasta que lo abras. Los accesos al escritorio y la terminal mantienen su posición al cargar los datos. El uso de recursos solo se actualiza mientras los detalles están abiertos."
+        },
+        {
+          "locale": "zh-Hans",
+          "whatsNew": "CPU、内存和磁盘用量默认收起，点击后再查看。资源数据加载时，桌面和终端快捷入口保持原位。仅在打开用量详情时刷新资源数据。"
+        }
+      ],
+      "screenshots": [
+        {
+          "locale": "en-US",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_APPLE_VISION_PRO"
+          ]
+        },
+        {
+          "locale": "ja",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_APPLE_VISION_PRO"
+          ]
+        },
+        {
+          "locale": "es-ES",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_APPLE_VISION_PRO"
+          ]
+        },
+        {
+          "locale": "zh-Hans",
+          "count": 4,
+          "deliveryState": "COMPLETE",
+          "displayTypes": [
+            "APP_APPLE_VISION_PRO"
+          ]
+        }
+      ]
+    }
+  ],
+  "verifiedAt": "2026-10-31T17:07:09.002Z"
+}
