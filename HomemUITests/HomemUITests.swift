@@ -274,6 +274,142 @@ final class HomemUITests: XCTestCase {
             } catch { XCTFail("Could not save release screenshot: \(error)") }
         }
     }
+    @MainActor func testStreamingComparisonAndReopenedHistory() async throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchFixture(scenario: "comparison", useAccessToken: true)
+        let conversation = app.buttons["conversation_comparison"]
+        let composer = app.textFields["messageComposer"]
+        let tables = app.scrollViews.matching(identifier: "chat.table")
+        let source = app.buttons["chat.source"]
+        let prompt = "Compare workspaces and plan next week."
+        let heading = app.staticTexts["Which workspace fits?"]
+        let literal = app.staticTexts["| This is an example, not a second table. |\n| --- |\n| keep | these | bars |"]
+        let rawSpec = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "/elements/hours")).firstMatch
+        let ending = app.staticTexts["The schedule leaves time for feedback on both days."]
+
+        func cell(_ table: XCUIElement, _ label: String) -> XCUIElement {
+            table.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+        }
+        func resume(after stage: String) async throws {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:18765/ui/comparison/\(stage)")!)
+            request.httpMethod = "POST"
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+
+        XCTAssertTrue(conversation.waitForExistence(timeout: 10))
+        conversation.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap(); composer.typeText(prompt)
+        app.buttons["sendMessage"].tap()
+        let separator = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "| :--- | :---: | --")).firstMatch
+        XCTAssertTrue(separator.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts[prompt].exists)
+        XCTAssertEqual(tables.count, 0)
+        capture(app, "Comparison-01-incomplete-separator")
+        try await resume(after: "separator")
+
+        XCTAssertTrue(rawSpec.waitForExistence(timeout: 10))
+        XCTAssertEqual(tables.count, 1)
+        XCTAssertTrue(literal.exists)
+        XCTAssertFalse(source.exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "value == 'Total'")).firstMatch.exists)
+        XCTAssertTrue(rawSpec.label.hasSuffix(#""summary":{"task":"Total","mon":7,"tue":"#))
+        if !rawSpec.isHittable { app.swipeUp() }
+        XCTAssertTrue(rawSpec.isHittable)
+        capture(app, "Comparison-02-incomplete-spec")
+        // Read above the live reply; completing the same turn must not jump to the end.
+        app.swipeDown()
+        for _ in 0..<2 where !heading.isHittable { app.swipeDown() }
+        XCTAssertTrue(heading.isHittable)
+        try await resume(after: "spec")
+        XCTAssertTrue(ending.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["sendMessage"].waitForExistence(timeout: 10))
+        XCTAssertTrue(heading.isHittable)
+        XCTAssertFalse(rawSpec.exists)
+        XCTAssertEqual(tables.count, 2)
+        let wide = tables.element(boundBy: 0)
+        let hours = tables.element(boundBy: 1)
+        XCTAssertLessThan(wide.frame.maxY, literal.frame.minY)
+        XCTAssertLessThan(literal.frame.maxY, hours.frame.minY)
+        capture(app, "Comparison-03-workspaces")
+
+        // Horizontal movement belongs to the grid, not the surrounding turn.
+        XCTAssertEqual(wide.value as? String, "Rows: 3. Columns: 6.")
+        let region = cell(wide, "Row 1, Region")
+        XCTAssertEqual(region.value as? String, "東京")
+        XCTAssertEqual(cell(wide, "Row 3, Region").value as? String, "台北")
+        let startX = region.frame.minX
+        let headingFrame = heading.frame
+        wide.swipeLeft()
+        if app.frame.width < 500 {
+            XCTAssertTrue(!region.exists || region.frame.minX < startX - 10)
+        }
+        XCTAssertEqual(heading.frame, headingFrame)
+        XCTAssertEqual(cell(wide, "Row 3, Free space").value as? String, "1,024 GB")
+        XCTAssertEqual(cell(wide, "Row 1, Estimated monthly cost").value as? String, "$0")
+        XCTAssertEqual(cell(wide, "Row 2, Notes").value as? String, "Use src for A|B tests")
+        XCTAssertEqual(cell(wide, "Row 3, Notes").value as? String, "Empty cell")
+        capture(app, "Comparison-04-workspace-notes")
+        wide.swipeRight()
+        if !ending.isHittable {
+            // A default swipe on a short row may travel just a few points. Start
+            // inside the grid and drag far enough to move the parent transcript.
+            let start = wide.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+            let end = start.withOffset(CGVector(dx: 0, dy: -app.frame.height * 0.25))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            XCTAssertTrue(!heading.isHittable || heading.frame.minY < headingFrame.minY)
+        }
+        for _ in 0..<2 where !ending.isHittable { app.swipeUp() }
+        XCTAssertTrue(ending.isHittable)
+        XCTAssertTrue(app.staticTexts["Keep the last hour free for review."].exists)
+        XCTAssertEqual(hours.label, "Hours by activity")
+        XCTAssertEqual(hours.value as? String, "Rows: 4. Columns: 3.")
+        XCTAssertEqual(cell(hours, "Row 1, Mon").value as? String, "3")
+        XCTAssertEqual(cell(hours, "Row 1, Tue").value as? String, "2")
+        XCTAssertEqual(cell(hours, "Row 4, Activity").value as? String, "Total")
+        XCTAssertEqual(cell(hours, "Row 4, Mon").value as? String, "7")
+        XCTAssertEqual(cell(hours, "Row 4, Tue").value as? String, "7")
+        XCTAssertTrue(app.staticTexts["Hours exclude review time."].exists)
+        capture(app, "Comparison-05-hours")
+        XCTAssertTrue(source.isHittable)
+        source.tap()
+        XCTAssertTrue(rawSpec.waitForExistence(timeout: 5))
+        XCTAssertTrue(rawSpec.label.contains(#""footnote":"Hours exclude review time.""#))
+        XCTAssertTrue(app.buttons["Copy source"].exists)
+        capture(app, "Comparison-06-original-source")
+
+        // Cold launch without resetting the fixture: this must load persisted HTTP history.
+        let historyPath = "/ui-api/bots/atlas/messages"
+        let historyReads = try app.fixtureRequestCount(historyPath)
+        app.terminate(); app.launch()
+        XCTAssertTrue(conversation.waitForExistence(timeout: 15))
+        conversation.tap()
+        XCTAssertTrue(ending.waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(try app.fixtureRequestCount(historyPath), historyReads)
+        XCTAssertEqual(try app.fixtureRequestCount("messages:first"), 1)
+        XCTAssertEqual(tables.count, 2)
+        XCTAssertTrue(literal.exists)
+        XCTAssertFalse(rawSpec.exists)
+        capture(app, "Comparison-07-reopened")
+
+        // Paste inside Homem rather than reading another process's pasteboard.
+        let copies = app.buttons.matching(identifier: "chat.table.copy")
+        XCTAssertEqual(copies.count, 2)
+        copies.element(boundBy: 1).tap()
+        composer.tap()
+        composer.press(forDuration: 1)
+        let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Paste'")).firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        paste.tap()
+        let expected = "Activity\tMon\tTue\nDesign\t3\t2\nBuild\t4\t5\nTravel\t0\t0\nTotal\t7\t7"
+        XCTAssertEqual(composer.value as? String, expected)
+        capture(app, "Comparison-08-table-copy")
+        composer.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: expected.count))
+        app.buttons["hideChatKeyboard"].tap()
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
     @MainActor func testConnectedConversationAndWorkspace() throws {
         let app = XCUIApplication(); app.launchFixture()
         XCTAssertTrue(app.buttons["conversation_welcome"].waitForExistence(timeout: 10))

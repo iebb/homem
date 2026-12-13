@@ -180,14 +180,18 @@ class Handler(BaseHTTPRequestHandler):
                 elif event["type"] == "message":
                     turn_id = event["invocation_id"]
                     user = {"turn_id": turn_id, "role": "user", "text": event.get("text", ""), "timestamp": "2026-09-17T00:00:00Z", "attachments": event.get("attachments", []), "workspace_target_id": event.get("workspace_target_id", "")}
-                    run = {"run_id": "fixture-run", "turn_id": turn_id, "status": "running", "request_user_turn": user, "messages": [{"id": 1, "type": "text", "content": "Verified "}]}
+                    chunks = iter(("Verified ", "native WebSocket response."))
+                    if self.path.startswith('/ui-api/') and session == 'comparison' and ui_fixture.SCENARIO == 'comparison':
+                        chunks = ui_fixture.comparison_chunks()
+                    run = {"run_id": "fixture-run", "turn_id": turn_id, "status": "running", "request_user_turn": user, "messages": [{"id": 1, "type": "text", "content": next(chunks)}]}
                     self.ws_send({"type": "run_accepted", "session_id": session, "run_id": "fixture-run", "turn_id": turn_id, "invocation_id": turn_id})
                     seq += 1
                     self.ws_send({"type": "runtime_snapshot", "session_id": session, "snapshot": {"epoch": "fixture-epoch", "seq": seq, "current_run_view": run}})
-                    time.sleep(0.15)
-                    seq += 1
-                    self.ws_send({"type": "runtime_delta", "session_id": session, "epoch": "fixture-epoch", "seq": seq, "delta": {"message_appends": [{"id": 1, "type": "text", "content": "native WebSocket response."}]}})
-                    run["messages"][0]["content"] = "Verified native WebSocket response."
+                    for chunk in chunks:
+                        time.sleep(0.15)
+                        seq += 1
+                        self.ws_send({"type": "runtime_delta", "session_id": session, "epoch": "fixture-epoch", "seq": seq, "delta": {"message_appends": [{"id": 1, "type": "text", "content": chunk}]}})
+                        run["messages"][0]["content"] += chunk
                     with LOCK:
                         turns = [user, {"turn_id": turn_id, "role": "assistant", "messages": run["messages"], "timestamp": "2026-09-17T00:00:01Z"}]
                         if self.path.startswith("/ui-api/"):

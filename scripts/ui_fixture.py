@@ -10,12 +10,63 @@ DOCUMENTS = {}
 MESSAGES = {}
 COUNTS = {}
 SCENARIO = ''
+COMPARISON_GATES = {}
+
+# comparison-sample.md, including the escaped pipe and final newline.
+COMPARISON = r"""## Which workspace fits?
+
+**Studio** is the least expensive choice with enough memory. The free space below is for the project, after installing its tools.
+
+| Workspace | Region | Memory | Free space | Estimated monthly cost | Notes |
+| :--- | :---: | ---: | ---: | ---: | :--- |
+| Local | 東京 | 4 GB | 8 GB | $0 | Keep for notes |
+| **Studio** | Madrid | 16 GB | 120 GB | **$18** | Use `src` for A\|B tests |
+| Archive | 台北 | 32 GB | 1,024 GB | $35 |  |
+
+> The cost estimate excludes backups.
+
+1. Open the **Studio** workspace.
+2. Check the folder name before moving anything.
+
+```text
+| This is an example, not a second table. |
+| --- |
+| keep | these | bars |
+```
+
+### Next week’s time split
+
+```spec
+{"op":"add","path":"/root","value":"plan"}
+{"op":"add","path":"/elements/plan","value":{"type":"Stack","props":{"gap":"md"},"children":["lead","hours"]}}
+{"op":"add","path":"/elements/lead","value":{"type":"Text","props":{"text":"Keep the last hour free for review."},"children":[]}}
+{"op":"add","path":"/elements/hours","value":{"type":"Table","props":{"title":"Hours by activity","columns":[{"key":"task","label":"Activity"},{"key":"mon","label":"Mon","align":"right"},{"key":"tue","label":"Tue","align":"right"}],"rows":[{"tue":2,"task":"Design","mon":3},{"task":"Build","mon":4,"tue":5},{"task":"Travel","mon":0,"tue":0}],"summary":{"task":"Total","mon":7,"tue":7},"footnote":"Hours exclude review time."},"children":[]}}
+```
+
+The schedule leaves time for feedback on both days.
+"""
+
+
+def comparison_chunks():
+    # Hold each incomplete state until XCTest has observed it, independent of
+    # simulator speed. Don't let an abandoned test resume on the next reset.
+    with LOCK:
+        gates = COMPARISON_GATES.copy()
+    start = 0
+    for stage, marker in [('separator', '| :--- | :---: | --'), ('spec', '"summary":{"task":"Total","mon":7,"tue":')]:
+        end = COMPARISON.index(marker) + len(marker)
+        yield COMPARISON[start:end]
+        if not gates[stage].wait(timeout=30):
+            raise ConnectionAbortedError('Comparison test stopped at ' + stage)
+        start = end
+    yield COMPARISON[start:]
 
 
 def reset(scenario=""):
     global SCENARIO
     with LOCK:
         SCENARIO = scenario
+        COMPARISON_GATES.clear()
         COLLECTIONS.clear(); DOCUMENTS.clear(); MESSAGES.clear(); COUNTS.clear()
         COLLECTIONS['/bots'] = [dict(id=b, name=b, display_name=n, is_active=True, status='ready', current_user_permissions=['chat','manage']) for b,n in [('atlas','Atlas'),('mika','Mika'),('sage','Sage')]]
         for b in ['atlas','mika','sage']:
@@ -36,6 +87,9 @@ def reset(scenario=""):
             DOCUMENTS[base+'/checks'] = {'state':'ok','issues':[]}
         COLLECTIONS['/bots/atlas/sessions'] = [dict(id=i,bot_id='atlas',title=t,type='chat',updated_at='2026-09-16T14:00:00Z') for i,t in [('welcome','A place for your next idea'),('research','A weekend in Kyoto')]]
         MESSAGES['welcome'] = [{'turn_id':'welcome','role':'assistant','messages':[{'id':1,'type':'text','content':'A conversation from the local test server.'}],'timestamp':'2026-09-16T14:00:00Z'}]
+        if scenario == 'comparison':
+            COLLECTIONS['/bots/atlas/sessions'] = [dict(id='comparison', bot_id='atlas', title='Workspaces', type='chat', updated_at='2026-09-17T00:00:00Z')]
+            COMPARISON_GATES.update(separator=threading.Event(), spec=threading.Event())
         if scenario == 'screenshots':
             COLLECTIONS['/bots/atlas/sessions'] = [
                 dict(id=i,bot_id='atlas',title=t,type='chat',updated_at='2026-09-30T14:00:00Z')
@@ -80,6 +134,11 @@ def response(path, method, body=None, authorization=''):
     with LOCK:
         if path=='/ui/reset': reset(body.get('scenario','')); return {},200
         if path=='/ui/counts': return dict(COUNTS),200
+        if method == 'POST' and path.startswith('/ui/comparison/'):
+            gate = COMPARISON_GATES.get(path.rsplit('/', 1)[1])
+            if gate is None: return {},404
+            gate.set()
+            return {},200
         COUNTS[path]=COUNTS.get(path,0)+1
         COUNTS[method+' '+path]=COUNTS.get(method+' '+path,0)+1
         if path=='/api/v1/auth/email-code/send': return {'resend_after':60},200

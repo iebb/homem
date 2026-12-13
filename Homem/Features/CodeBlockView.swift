@@ -6,6 +6,7 @@ struct CodeBlockView: View {
     let code: String
     var language: String? = nil
     var title: String? = nil
+    var copyAction = "Copy"
     @State private var highlighted: AttributedString?
     @State private var renderedRequest: RenderRequest?
     @State private var expanded = false
@@ -23,6 +24,7 @@ struct CodeBlockView: View {
             HStack(spacing: 8) {
                 Text(title ?? language?.nonEmpty ?? "Code".localized)
                     .font(.caption.weight(.medium)).lineLimit(1)
+                    .foregroundStyle(title == nil ? Color.replySecondary : Color.secondary)
                 if title != nil, let language, language != "plaintext" {
                     Text(language).font(.caption.monospaced()).foregroundStyle(.tertiary)
                 }
@@ -34,7 +36,7 @@ struct CodeBlockView: View {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption).frame(width: 44, height: 44)
                 }.buttonStyle(.plain).foregroundStyle(copied ? accent : .secondary)
-                    .accessibilityLabel((copied ? "Copied" : "Copy").localized)
+                    .accessibilityLabel((copied ? "Copied" : copyAction).localized)
                     .task(id: copied) {
                         guard copied else { return }
                         try? await Task.sleep(for: .seconds(2))

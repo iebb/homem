@@ -503,6 +503,8 @@ struct ChatContent: View {
     @FocusState private var composerFocused: Bool
     @State private var voice = VoiceRecorder()
     @State private var sentFirstMessage = false
+    @State private var nearBottom = true
+    @State private var chatGutter: CGFloat = 20
     private var presentedCanvas: some View {
         #if os(visionOS)
         transcript
@@ -541,7 +543,7 @@ struct ChatContent: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 26) {
+                LazyVStack(alignment: .leading, spacing: 24) {
                     HStack { AgentAvatar(name: destination.botName, avatarURL: store.bots.first { $0.id == destination.botID }?.value.avatarURL ?? "", size: 34); VStack(alignment: .leading, spacing: 3) { Text(destination.botName).font(.subheadline.weight(.semibold)); Text(model.connection.localized).font(.caption).foregroundStyle(.secondary) }; Spacer() }.padding(.bottom, 8)
                     if model.hasMore { Button("Load earlier messages".localized) { Task { await model.loadHistory(older: true) } }.disabled(model.loading).frame(maxWidth: .infinity) }
                     if model.history.isEmpty && !model.loading && !model.active { EmptyState(title: "What’s on your mind?", symbol: "sparkle", detail: "Ask a question, share a file, or start with an idea.").padding(.top, 30) }
@@ -560,11 +562,21 @@ struct ChatContent: View {
                     if model.active { HStack(spacing: 8) { Image(systemName: "sparkle").foregroundStyle(accent).symbolEffect(.pulse, options: .repeating); Text(model.runtime.run["status"] == "waiting_decision" ? "Waiting for your response".localized : "Working…".localized).font(.caption).foregroundStyle(.secondary) } }
                     if let error = model.error { ErrorBanner(message: error) { Task { await model.loadHistory() } } }
                     Color.clear.frame(height: 1).id("bottom")
-                }.padding(22).frame(maxWidth: 840).frame(maxWidth: .infinity)
+                            .onAppear { nearBottom = true }
+                            .onDisappear { nearBottom = false }
+                }.padding(.vertical, 22).padding(.horizontal, chatGutter)
+                    .frame(maxWidth: 840).frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                let width = geometry.size.width
+                return width < 375 ? 16 : width < 500 ? 20 : 22
+            } action: { chatGutter = $0 }
             .dismissKeyboardOnScroll()
-            .onChange(of: model.latestTurnID) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: model.latestTurnID) { old, _ in
+                guard old == nil || nearBottom || model.visibleTurns.last?["role"] == "user" else { return }
+                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             .onChange(of: composerFocused) { _, focused in if focused { proxy.scrollTo("bottom", anchor: .bottom) } }
             composer
             }
@@ -657,28 +669,55 @@ struct TurnView: View {
     let turn: JSONValue
     let agentName: String
     let model: ChatModel
+
+    private var userAvatar: some View {
+        AgentAvatar(name: store.accountName, avatarURL: store.accountAvatarURL, size: 30)
+            .accessibilityHidden(false).accessibilityLabel("You".localized)
+    }
+
+    private func userText(_ text: String) -> some View {
+        MarkdownContent(text: text)
+            .padding(.horizontal, 15).padding(.vertical, 12)
+            .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func userMessage(_ text: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            if !text.isEmpty, text.utf8.count <= 180, !text.contains(where: \.isNewline) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    Spacer(minLength: 12)
+                    userText(text).fixedSize(horizontal: true, vertical: false)
+                    userAvatar
+                }
+            }
+            VStack(alignment: .trailing, spacing: 8) {
+                userAvatar
+                if !text.isEmpty { userText(text) }
+            }.frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                if turn["role"] == "user" {
-                    Spacer(minLength: 0)
-                    AgentAvatar(name: store.accountName, avatarURL: store.accountAvatarURL, size: 30)
-                        .accessibilityHidden(false)
-                        .accessibilityLabel("You".localized)
-                } else if turn["role"] == "system" {
+        VStack(alignment: .leading, spacing: 8) {
+            if turn["role"] == "user" {
+                userMessage(turn["text"].string)
+            } else if turn["role"] == "system" {
+                HStack(spacing: 8) {
                     Label("Workspace".localized, systemImage: "square.stack.3d.up")
                         .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                } else {
+                }
+            } else {
+                HStack(spacing: 8) {
                     AgentAvatar(name: agentName, avatarURL: store.bots.first { $0.id == model.botID }?.value.avatarURL ?? "", size: 30)
                         .accessibilityHidden(true)
                     Text(agentName).font(.subheadline.weight(.semibold))
                     Spacer(minLength: 0)
                 }
             }
-            if turn["role"] == "user" { MarkdownContent(text: turn["text"].string).frame(maxWidth: .infinity, alignment: .leading).padding(16).background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 18)) }
             ForEach(Array(turn["attachments"].array.enumerated()), id: \.offset) { _, item in AttachmentView(item: item, model: model) }
-            MessageSequence(messages: turn["messages"].array, model: model)
+            MessageSequence(messages: turn["messages"].array, model: model,
+                            assistant: turn["role"] == "assistant", isFinal: model.isComplete(turn))
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -686,9 +725,13 @@ struct TurnView: View {
 struct MessageBlockView: View {
     let message: JSONValue
     let model: ChatModel
+    let assistant: Bool
+    let isFinal: Bool
     var body: some View {
         switch message["type"].string {
-        case "text": MarkdownContent(text: message["content"].string)
+        case "text":
+            if assistant { ChatReplyView(text: message["content"].string, isFinal: isFinal).equatable() }
+            else { MarkdownContent(text: message["content"].string) }
         case "reasoning": DisclosureGroup { MarkdownContent(text: message["content"].string).foregroundStyle(.secondary) } label: { Label("Thinking".localized, systemImage: "sparkles").font(.subheadline).foregroundStyle(.secondary) }
         case "tool": ToolActivityView(messages: [message], model: model)
         case "attachments": ForEach(Array(message["attachments"].array.enumerated()), id: \.offset) { _, item in AttachmentView(item: item, model: model) }

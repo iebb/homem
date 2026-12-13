@@ -18,10 +18,12 @@ struct MessageGroup: Identifiable {
 struct MessageSequence: View {
     let messages: [JSONValue]
     let model: ChatModel
+    let assistant: Bool
+    let isFinal: Bool
     var body: some View {
         ForEach(MessageGroup.group(messages)) { group in
             if group.isToolGroup { ToolActivityView(messages: group.messages, model: model) }
-            else { ForEach(Array(group.messages.enumerated()), id: \.offset) { _, message in MessageBlockView(message: message, model: model) } }
+            else { ForEach(Array(group.messages.enumerated()), id: \.offset) { _, message in MessageBlockView(message: message, model: model, assistant: assistant, isFinal: isFinal) } }
         }
     }
 }

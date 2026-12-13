@@ -10,6 +10,8 @@ struct MacChat: View {
     @State private var locations: [RunLocation] = []
     @State private var voice = VoiceRecorder()
     @FocusState private var composing: Bool
+    @State private var nearBottom = true
+    @State private var narrow = false
     init(api: APIClient, destination: ChatDestination) {
         self.destination = destination
         _model = State(initialValue: ChatModel(api: api, botID: destination.botID, sessionID: destination.sessionID))
@@ -31,9 +33,16 @@ struct MacChat: View {
                         if model.active { HStack { ProgressView().controlSize(.mini); Text(model.runtime.run["status"] == "waiting_decision" ? "Waiting for your response" : "Working…").foregroundStyle(.secondary).font(.caption) } }
                         if let error = model.error { MacError(message: error) { Task { await model.loadHistory() } } }
                         Color.clear.frame(height: 1).id("bottom")
-                    }.padding(24).frame(maxWidth: 820).frame(maxWidth: .infinity)
+                            .onAppear { nearBottom = true }
+                            .onDisappear { nearBottom = false }
+                    }.padding(.vertical, 24).padding(.horizontal, narrow ? 16 : 24)
+                        .frame(maxWidth: 820).frame(maxWidth: .infinity)
                 }.defaultScrollAnchor(.bottom)
-                    .onChange(of: model.latestTurnID) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+                    .onGeometryChange(for: Bool.self) { $0.size.width < 420 } action: { narrow = $0 }
+                    .onChange(of: model.latestTurnID) { old, _ in
+                        guard old == nil || nearBottom || model.visibleTurns.last?["role"] == "user" else { return }
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                     .onChange(of: composing) { _, focused in if focused { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
             if !model.queue.items.isEmpty || model.queue.error != nil {
@@ -127,7 +136,7 @@ struct MacTurn: View {
             }
             ForEach(turn["attachments"].array, id: \.self) { item in Label(item["name"].string, systemImage: "paperclip").font(.caption).foregroundStyle(.secondary) }
             ForEach(Array(turn["messages"].array.enumerated()), id: \.offset) { _, message in
-                MacMessage(message: message, model: model)
+                MacMessage(message: message, model: model, assistant: turn["role"] == "assistant", isFinal: model.isComplete(turn))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -135,9 +144,12 @@ struct MacTurn: View {
 struct MacMessage: View {
     let message: JSONValue
     let model: ChatModel
+    let assistant: Bool
+    let isFinal: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             switch message["type"].string {
+            case "text" where assistant: ChatReplyView(text: message["content"].string, isFinal: isFinal).equatable()
             case "reasoning": DisclosureGroup("Thinking") { MacMarkdown(text: message["content"].string).foregroundStyle(.secondary) }.font(.callout)
             case "tool":
                 DisclosureGroup {
@@ -207,15 +219,31 @@ struct MacMarkdown: View {
 struct MacCode: View {
     let text: String
     var language: String?
+    var copyAction = "Copy"
     @Environment(\.colorScheme) private var scheme
+    private struct Request: Equatable {
+        let text: String
+        let language: String?
+        let dark: Bool
+    }
+    private var request: Request { Request(text: text, language: language, dark: scheme == .dark) }
+    @State private var rendered: Request?
     @State private var highlighted = AttributedString()
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text(language ?? "Code"); Spacer(); Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(10)
+            HStack { Text(language ?? "Code"); Spacer(); Button(copyAction.localized) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }.buttonStyle(.plain) }.font(.caption).foregroundStyle(.secondary).padding(10)
             Divider()
-            ScrollView(.horizontal) { Text(highlighted.characters.isEmpty ? AttributedString(text) : highlighted).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
+            ScrollView(.horizontal) { Text(rendered == request ? highlighted : AttributedString(text)).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
         }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .task(id: text + String(describing: scheme)) { highlighted = await CodeHighlighting.render(text, language: language, dark: scheme == .dark) }
+        .task(id: request) {
+            let current = request
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            let result = await CodeHighlighting.render(current.text, language: current.language, dark: current.dark)
+            guard !Task.isCancelled else { return }
+            highlighted = result
+            rendered = current
+        }
     }
 }
 struct MacError: View {
