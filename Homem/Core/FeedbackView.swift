@@ -52,6 +52,19 @@ private struct FeedbackView: View {
     private enum Focus: Hashable { case add, remove(UUID), error, invalidImage, sending }
     @AccessibilityFocusState private var focus: Focus?
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    // Form footers and the standard placeholder fade on grouped surfaces.
+    @Environment(\.appAccent) private var feedbackAccent
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var supportInk: Color {
+        if contrast == .increased { return .primary }
+        return colorScheme == .dark ? Color(red: 184/255, green: 184/255, blue: 192/255)
+                                    : Color(red: 91/255, green: 91/255, blue: 101/255)
+    }
+    private var mainInk: Color {
+        colorScheme == .dark ? Color(white: 0.98) : Color(white: 0.08)
+    }
+    #endif
     private var errorColor: Color {
         #if os(visionOS)
         return .primary
@@ -151,12 +164,24 @@ private struct FeedbackView: View {
         #endif
     }
 
-    private var cancelButton: some View {
-        Button("Cancel".localized, role: .cancel) {
-            if hasDraft { confirmingDiscard = true } else { dismiss() }
+    private func requestClose() {
+        if hasDraft { confirmingDiscard = true } else { dismiss() }
+    }
+
+    @ViewBuilder private var cancelControl: some View {
+        #if os(iOS)
+        Button(role: .cancel, action: requestClose) {
+            Label("Cancel".localized, systemImage: "xmark").labelStyle(.iconOnly)
         }
-        .disabled(sending).accessibilityIdentifier("feedbackCancel")
-        .confirmationDialog("Discard unsaved changes?".localized, isPresented: $confirmingDiscard,
+        #else
+        Button("Cancel".localized, role: .cancel, action: requestClose)
+        #endif
+    }
+
+    private var cancelButton: some View {
+        cancelControl
+            .disabled(sending).accessibilityIdentifier("feedbackCancel")
+            .confirmationDialog("Discard unsaved changes?".localized, isPresented: $confirmingDiscard,
                             titleVisibility: .visible) {
             Button("Discard changes".localized, role: .destructive) { dismiss() }
             Button("Cancel".localized, role: .cancel) {}
@@ -213,6 +238,20 @@ private struct FeedbackView: View {
                     .accessibilityLabel("Message".localized)
                     .accessibilityHint("What happened, or what could we improve?".localized)
                     .accessibilityIdentifier("feedbackMessage")
+                #elseif os(iOS)
+                TextField("Message".localized, text: $message, prompt: Text(verbatim: ""), axis: .vertical)
+                    .labelsHidden().lineLimit(5...10).focused($editingMessage)
+                    .overlay(alignment: .topLeading) {
+                        if message.isEmpty {
+                            Text("What happened, or what could we improve?".localized)
+                                .font(.body).foregroundStyle(supportInk)
+                                .multilineTextAlignment(.leading)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityLabel("Message".localized)
+                    .accessibilityHint("What happened, or what could we improve?".localized)
+                    .accessibilityIdentifier("feedbackMessage")
                 #else
                 TextField("Message".localized, text: $message,
                           prompt: Text("What happened, or what could we improve?".localized), axis: .vertical)
@@ -222,24 +261,39 @@ private struct FeedbackView: View {
                 #endif
             } header: {
                 Text("Message".localized).accessibilityHidden(true)
+                    #if os(iOS)
+                    .foregroundStyle(supportInk)
+                    #endif
             } footer: {
                 if overLimit {
                     Text("Shorten your message to 4,000 characters or fewer.".localized).foregroundStyle(errorColor)
                 } else {
                     Text("Up to 4,000 characters and 4 images.".localized)
+                        #if os(iOS)
+                        .foregroundStyle(supportInk)
+                        #endif
                 }
             }
             Section {
                 if !attachments.isEmpty { thumbnails }
                 HStack {
                     picker.disabled(atCapacity || loading)
+                        #if os(iOS)
+                        .tint(atCapacity || loading || sending ? supportInk : feedbackAccent)
+                        .saturation(atCapacity || loading || sending ? 0 : 1)
+                        #endif
                         .accessibilityIdentifier("feedbackAddImage")
                         .accessibilityFocused($focus, equals: .add)
                     Spacer()
                     if loading { ProgressView().controlSize(.small) }
                     if !attachments.isEmpty {
                         Text(verbatim: "\(attachments.count)/\(FeedbackConfig.maximumImages)")
-                            .monospacedDigit().foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            #if os(iOS)
+                            .foregroundStyle(supportInk)
+                            #else
+                            .foregroundStyle(.secondary)
+                            #endif
                     }
                 }
                 if imageFailed {
@@ -249,8 +303,15 @@ private struct FeedbackView: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Keep passwords, access tokens, verification codes and private chats out of your message and images.".localized)
+                        #if os(iOS)
+                        .foregroundStyle(mainInk)
+                        #else
                         .foregroundStyle(.primary)
+                        #endif
                     Text("The Homem team also receives the app version and build, device model, system version, language and region.".localized)
+                        #if os(iOS)
+                        .foregroundStyle(supportInk)
+                        #endif
                 }.font(.footnote).fixedSize(horizontal: false, vertical: true)
             }
         }

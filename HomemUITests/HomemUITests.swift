@@ -191,6 +191,7 @@ final class HomemUITests: XCTestCase {
     }
     @MainActor func testFeedbackCancelDiscardsDraft() {
         continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchFixture()
         selectTab("Settings", in: app)
@@ -210,22 +211,48 @@ final class HomemUITests: XCTestCase {
             XCTAssertFalse(send.isEnabled)
         }
 
+        let draft = "Could I pin a favorite chat to the top of the list?"
         openEmptyDraft()
         message.tap()
-        message.typeText("Fixture feedback")
+        message.typeText(draft)
         XCTAssertTrue(send.isEnabled)
+        let keyboard = app.keyboards.firstMatch
+        let keyboardTop = keyboard.exists ? keyboard.frame.minY : app.frame.maxY
         cancel.tap()
         let discard = app.buttons["Discard changes"]
         XCTAssertTrue(discard.waitForExistence(timeout: 5))
-        app.sheets.containing(.button, identifier: "Discard changes").buttons["Cancel"].firstMatch.tap()
+        capture(app, "Feedback-05-confirmation")
+
+        let promptCancels = app.buttons.matching(NSPredicate(format: "label == 'Cancel' AND identifier != 'feedbackCancel'"))
+        if let promptCancel = promptCancels.allElementsBoundByIndex.first(where: { $0.isHittable }) {
+            promptCancel.tap()
+        } else {
+            // A popover may omit Cancel. Tap the opposite side gutter, below the toolbar and above the keyboard.
+            let screen = app.frame
+            let action = discard.frame
+            let lowerY = min(screen.midY, keyboardTop - 40)
+            let y = action.maxY + 44 < lowerY ? lowerY : screen.minY + screen.height * 0.2
+            let x = action.midX < screen.midX ? screen.maxX - 12 : screen.minX + 12
+            XCTAssertFalse(action.insetBy(dx: -12, dy: -12).contains(CGPoint(x: x, y: y)))
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x - screen.minX, dy: y - screen.minY)).tap()
+        }
+        XCTAssertTrue(discard.waitForNonExistence(timeout: 5))
         XCTAssertTrue(message.waitForExistence(timeout: 5))
-        XCTAssertEqual(message.value as? String, "Fixture feedback")
+        XCTAssertEqual(message.value as? String, draft)
+        XCTAssertTrue(send.isEnabled)
+        capture(app, "Feedback-06-preserved")
+
         cancel.tap()
         XCTAssertTrue(discard.waitForExistence(timeout: 5))
         discard.tap()
+        XCTAssertTrue(discard.waitForNonExistence(timeout: 5))
         XCTAssertTrue(message.waitForNonExistence(timeout: 5))
         openEmptyDraft()
         cancel.tap()
+        XCTAssertTrue(message.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(discard.exists)
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertTrue(open.isHittable)
     }
     #if DEBUG && targetEnvironment(simulator)
     @MainActor func testFeedbackRetryWithFourImages() {

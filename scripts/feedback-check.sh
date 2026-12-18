@@ -78,7 +78,7 @@ for test in json.loads((source / 'manifest.json').read_text()):
         continue
     for item in test['attachments']:
         name = item.get('suggestedHumanReadableName', '')
-        if not re.search(r'Feedback-0[1-4]-', name, re.I):
+        if not re.search(r'Feedback-0[1-6]-', name, re.I):
             continue
         image = source / item['exportedFileName']
         if image.is_symlink() or image.resolve().parent != source.resolve():
@@ -94,7 +94,7 @@ accepted=re.findall(r'Validated synthetic text and 4 distinct JPEGs; sha256=([a-
 print('Local receiver responses:', [code for digest,code in accepted])
 if len(accepted)!=2 or accepted[0][0]!=accepted[1][0] or [x[1] for x in accepted]!=['503','201']:
     raise SystemExit('Did not observe matching localhost failure and retry')
-if (passed, failed, skipped) != (10, 0, 0) or shots<4:
+if (passed, failed, skipped) != (10, 0, 0) or shots<6:
     raise SystemExit('Expected ten passing tests and retained UI screenshots')
 PY
 exit "$status"
