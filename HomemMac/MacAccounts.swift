@@ -85,7 +85,11 @@ struct MacAccountSettings: View {
                 }.padding(.vertical, 4)
             }
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
-            Button("Add Account…") { adding = true }
+            HStack {
+                Button("Add Account…") { adding = true }
+                Spacer()
+                FeedbackButton()
+            }
         }.padding(24)
         .sheet(isPresented: $adding) { MacLogin().environment(store).frame(width: 560, height: 580) }
         .alert("Remove Account?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {

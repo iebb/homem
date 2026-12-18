@@ -2,6 +2,8 @@ import SwiftUI
 
 @main struct HomemApp: App {
     @State private var store = AppStore()
+
+    init() { FeedbackConfig.startCrashReports() }
     var body: some Scene {
         #if os(visionOS)
         WindowGroup(id: "workspace") {

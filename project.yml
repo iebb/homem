@@ -45,6 +45,8 @@ targets:
         group: Homem/Resources
       - path: Homem/Resources/memoh-openapi.json
         group: Homem/Resources
+      - path: Homem/Resources/PrivacyInfo.xcprivacy
+        group: Homem/Resources
       - path: UITestSupport/App/OfficialLoginFixture.swift
     settings:
       base:

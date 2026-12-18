@@ -189,6 +189,109 @@ final class HomemUITests: XCTestCase {
         alert.buttons["Cancel"].tap()
         XCTAssertTrue(conversation.exists)
     }
+    @MainActor func testFeedbackCancelDiscardsDraft() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchFixture()
+        selectTab("Settings", in: app)
+        let open = app.buttons["openFeedback"]
+        let message = app.descendants(matching: .any).matching(identifier: "feedbackMessage").firstMatch
+        let send = app.buttons["feedbackSend"]
+        let cancel = app.buttons["feedbackCancel"]
+        for _ in 0..<3 where !open.exists || !open.isHittable { app.swipeUp() }
+
+        func openEmptyDraft() {
+            XCTAssertTrue(open.waitForExistence(timeout: 5))
+            open.tap()
+            XCTAssertTrue(message.waitForExistence(timeout: 5))
+            let value = message.value as? String
+            XCTAssertTrue((value ?? "").isEmpty || value == message.placeholderValue)
+            XCTAssertTrue(send.waitForExistence(timeout: 5))
+            XCTAssertFalse(send.isEnabled)
+        }
+
+        openEmptyDraft()
+        message.tap()
+        message.typeText("Fixture feedback")
+        XCTAssertTrue(send.isEnabled)
+        cancel.tap()
+        let discard = app.buttons["Discard changes"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        app.sheets.containing(.button, identifier: "Discard changes").buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        XCTAssertEqual(message.value as? String, "Fixture feedback")
+        cancel.tap()
+        XCTAssertTrue(discard.waitForExistence(timeout: 5))
+        discard.tap()
+        XCTAssertTrue(message.waitForNonExistence(timeout: 5))
+        openEmptyDraft()
+        cancel.tap()
+    }
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor func testFeedbackRetryWithFourImages() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        let draft = "Could I preview each image at full size before sending my message?"
+        app.launchArguments += ["--ui-feedback-images", "-AppleInterfaceStyle", "Light"]
+        app.launchEnvironment["HOMEM_UI_FEEDBACK_DRAFT"] = draft
+        app.launchFixture()
+        selectTab("Settings", in: app)
+        let open = app.buttons["openFeedback"]
+        for _ in 0..<3 where !open.exists || !open.isHittable { app.swipeUp() }
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+
+        let message = app.descendants(matching: .any).matching(identifier: "feedbackMessage").firstMatch
+        let failure = app.descendants(matching: .any).matching(identifier: "feedbackFailure").firstMatch
+        let addImage = app.buttons["feedbackAddImage"]
+        let send = app.buttons["feedbackSend"]
+        func assertIntactDraft() {
+            for index in 1...4 {
+                XCTAssertTrue(app.buttons["feedbackRemove\(index)"].waitForExistence(timeout: 5))
+            }
+            XCTAssertEqual(message.value as? String, draft)
+            XCTAssertTrue(addImage.exists)
+            XCTAssertFalse(addImage.isEnabled)
+            XCTAssertTrue(send.waitForExistence(timeout: 5))
+            XCTAssertTrue(send.isEnabled)
+        }
+
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+        let value = message.value as? String
+        XCTAssertTrue((value ?? "").isEmpty || value == message.placeholderValue)
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertTrue(addImage.waitForExistence(timeout: 5))
+        XCTAssertTrue(addImage.isEnabled)
+        XCTAssertFalse(app.buttons["feedbackRemove1"].exists)
+        capture(app, "Feedback-01-empty")
+
+        addImage.tap()
+        assertIntactDraft()
+        XCTAssertEqual(send.label, "Send")
+        XCTAssertFalse(failure.exists)
+        capture(app, "Feedback-02-four-images")
+
+        send.tap()
+        XCTAssertTrue(failure.waitForExistence(timeout: 10))
+        XCTAssertTrue(failure.label.contains("Couldn’t send feedback. Try again."))
+        assertIntactDraft()
+        XCTAssertEqual(send.label, "Retry")
+        capture(app, "Feedback-03-failed-retry")
+
+        send.tap()
+        let success = app.alerts["Feedback sent"]
+        XCTAssertTrue(success.waitForExistence(timeout: 10))
+        let done = success.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        capture(app, "Feedback-04-success")
+        done.tap()
+        XCTAssertTrue(success.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(message.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+    }
+    #endif
     @MainActor func testThemePreferencesPersist() throws {
         let app = XCUIApplication(); app.launchFixture()
         selectTab("Settings", in: app)
@@ -265,7 +368,7 @@ final class HomemUITests: XCTestCase {
     }
     @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
         let screenshot = app.screenshot()
-        let attachment = XCTAttachment(screenshot: screenshot); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        let attachment = XCTAttachment(screenshot: screenshot, quality: .original); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         if name.hasPrefix("Release-") {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("homem-release-captures")
             do {

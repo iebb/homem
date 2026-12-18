@@ -1,0 +1,63 @@
+name: Feedback checks
+
+on:
+  push:
+    branches: ['qa/feedback-6839']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'iebb/homem' && github.event.repository.private == false &&
+      github.event.deleted == false && github.run_attempt == '1'
+    name: ${{ matrix.check }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [HomemMac, HomemVision, iPhone]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify Xcode 27.2
+        shell: bash
+        run: |
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version"
+          grep -qx 'Xcode 27.2' "$RUNNER_TEMP/xcode-version"
+      - name: Ensure visionOS SDK is installed
+        if: matrix.check == 'HomemVision'
+        run: |
+          if ! xcrun --sdk xros --show-sdk-path >/dev/null 2>&1; then
+            xcodebuild -downloadPlatform visionOS
+          fi
+          xcrun --sdk xros --show-sdk-version
+      - name: Compile unsigned
+        if: matrix.check != 'iPhone'
+        env:
+          SCHEME: ${{ matrix.check }}
+          DESTINATION: ${{ matrix.check == 'HomemVision' && 'generic/platform=visionOS' || 'platform=macOS' }}
+        run: |
+          xcodebuild build -quiet -project Homem.xcodeproj -scheme "$SCHEME" \
+            -configuration Debug -destination "$DESTINATION" -skipPackagePluginValidation -onlyUsePackageVersionsFromResolvedFile \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM=
+          echo "$SCHEME: unsigned Debug build passed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check localizations and run eight unit and two UI tests
+        if: matrix.check == 'iPhone'
+        run: bash scripts/feedback-check.sh
+      - name: Retain only synthetic feedback screens and test counts
+        if: "!cancelled() && matrix.check == 'iPhone'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: feedback-iphone
+          path: |
+            ${{ runner.temp }}/feedback-report/results.txt
+            ${{ runner.temp }}/feedback-report/feedback-*.png
+          if-no-files-found: error
+          retention-days: 2

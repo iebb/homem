@@ -3,6 +3,8 @@ import AppKit
 
 @main struct HomemMacApp: App {
     @State private var store = AppStore()
+
+    init() { FeedbackConfig.startCrashReports() }
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {

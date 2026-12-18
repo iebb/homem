@@ -34,6 +34,7 @@ struct SettingsView: View {
                 if store.canAdmin { ResourceLink(title: "People", icon: "person.2", spec: .global("/users", title: "People")) }
             }
             Section("Preferences".localized) {
+                FeedbackButton()
                 Link("Privacy policy".localized, destination: URL(string: "https://docs.kitta.co/homem/")!)
                 #if !os(visionOS)
                 Picker("Appearance".localized, selection: $appearance) { Text("System".localized).tag("system"); Text("Light".localized).tag("light"); Text("Dark".localized).tag("dark") }.accessibilityIdentifier("appearancePicker")
