@@ -56,6 +56,20 @@ private struct FeedbackView: View {
     // Form footers and the standard placeholder fade on grouped surfaces.
     @Environment(\.appAccent) private var feedbackAccent
     @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage("color-scheme") private var accentName = "system"
+
+    // Retain the selected hue, with enough ink for translucent light controls.
+    private var actionInk: Color {
+        guard colorScheme == .light else { return feedbackAccent }
+        if contrast == .increased { return mainInk }
+        switch accentName {
+        case "memoh": return Color(red: 90/255, green: 40/255, blue: 140/255)
+        case "forest": return Color(red: 0, green: 83/255, blue: 50/255)
+        case "rose": return Color(red: 140/255, green: 18/255, blue: 65/255)
+        case "amber": return Color(red: 115/255, green: 58/255, blue: 0)
+        default: return Color(red: 0, green: 75/255, blue: 159/255)
+        }
+    }
     private var supportInk: Color {
         if contrast == .increased { return .primary }
         return colorScheme == .dark ? Color(red: 184/255, green: 184/255, blue: 192/255)
@@ -100,6 +114,9 @@ private struct FeedbackView: View {
             .alert("Feedback sent".localized, isPresented: $sent) {
                 Button("Done".localized) { dismiss() }
             }
+            #if os(iOS)
+            .tint(actionInk)
+            #endif
             // Own the import at sheet level: form rows can disappear while scrolling.
             #if os(macOS)
             .task(id: selectedFile) {
@@ -182,10 +199,10 @@ private struct FeedbackView: View {
         cancelControl
             .disabled(sending).accessibilityIdentifier("feedbackCancel")
             .confirmationDialog("Discard unsaved changes?".localized, isPresented: $confirmingDiscard,
-                            titleVisibility: .visible) {
-            Button("Discard changes".localized, role: .destructive) { dismiss() }
-            Button("Cancel".localized, role: .cancel) {}
-        }
+                                titleVisibility: .visible) {
+                Button("Discard changes".localized, role: .destructive) { dismiss() }
+                Button("Cancel".localized, role: .cancel) {}
+            }
     }
 
     @ViewBuilder private var sendButton: some View {
@@ -279,7 +296,7 @@ private struct FeedbackView: View {
                 HStack {
                     picker.disabled(atCapacity || loading)
                         #if os(iOS)
-                        .tint(atCapacity || loading || sending ? supportInk : feedbackAccent)
+                        .tint(atCapacity || loading || sending ? supportInk : actionInk)
                         .saturation(atCapacity || loading || sending ? 0 : 1)
                         #endif
                         .accessibilityIdentifier("feedbackAddImage")
