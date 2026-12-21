@@ -46,22 +46,21 @@ struct ToolActivityView: View {
     let messages: [JSONValue]
     let model: ChatModel
     @State private var expanded = false
-    private var running: Bool { messages.contains { $0["running"].bool } }
-    private var failed: Bool { messages.contains { $0["status"] == "error" || $0["status"] == "failed" || $0["output"]["is_error"].bool } }
-    private var title: String {
+    private func title(for status: ToolActivityStatus) -> String {
         if messages.count == 1 { return ToolPresentation.title(messages[0]["name"].string).localized }
-        return running ? AppLocalization.format("Working · %lld actions", messages.count) : AppLocalization.format("%lld actions", messages.count)
+        return status == .running ? AppLocalization.format("Working · %lld actions", messages.count) : AppLocalization.format("%lld actions", messages.count)
     }
     var body: some View {
+        let status = ToolActivityStatus.group(messages)
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() } } label: {
                 HStack(spacing: 7) {
-                    if running { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: failed ? "exclamationmark.circle" : "checkmark").font(.caption) }
-                    Text(title).font(.caption.weight(.medium)).lineLimit(2)
+                    if let symbol = status.symbol { Image(systemName: symbol).font(.caption) }
+                    else { ProgressView().controlSize(.mini) }
+                    Text(title(for: status)).font(.caption.weight(.medium)).lineLimit(2)
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(expanded ? 90 : 0))
                     Spacer(minLength: 0)
-                }.foregroundStyle(failed ? .orange : .secondary).frame(minHeight: 44).contentShape(Rectangle())
+                }.foregroundStyle(status == .failed ? .orange : .secondary).frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("toolActivity")
                 .accessibilityValue((expanded ? "Expanded" : "Collapsed").localized)
             if expanded {

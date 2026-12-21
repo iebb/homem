@@ -223,7 +223,7 @@ struct ChatTitleSearch: View {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             ZStack(alignment: .leading) {
                 if query.isEmpty {
-                    Text("Search chat titles".localized).foregroundStyle(.secondary)
+                    Text("Search chat titles".localized).foregroundStyle(Color.replySecondary)
                         .fixedSize(horizontal: false, vertical: true).accessibilityHidden(true)
                 }
                 TextField("", text: $query)
@@ -268,6 +268,7 @@ struct ChatDirectoryRow: View {
     let session: Record
     let working: Bool
     var sidebar = false
+    var selected = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var appearance
     @Environment(\.colorSchemeContrast) private var contrast
@@ -283,7 +284,9 @@ struct ChatDirectoryRow: View {
     private var verticalInset: CGFloat { sidebar ? 8 : 12 }
     #endif
     private var secondary: Color {
-        if contrast == .increased { return .primary }
+        // Native sidebar text reverses automatically for the active selection
+        // and returns to label color when keyboard focus moves to the draft.
+        if (sidebar && selected) || contrast == .increased { return .primary }
         #if os(iOS)
         return appearance == .dark ? Color(red: 0.77, green: 0.77, blue: 0.81) : Color(red: 0.36, green: 0.36, blue: 0.40)
         #else
@@ -364,7 +367,7 @@ struct ChatDirectoryRow: View {
     @ViewBuilder private var activity: some View {
         if working {
             HStack(spacing: 5) {
-                ProgressView().controlSize(.small).tint(accent).accessibilityHidden(true)
+                ProgressView().controlSize(.small).tint(sidebar && selected ? Color.primary : accent).accessibilityHidden(true)
                 Text("Working…".localized).fontWeight(.medium).foregroundStyle(.primary)
             }.accessibilityIdentifier("conversationRunning_" + session.id)
         }

@@ -112,6 +112,39 @@ import XCTest
         XCTAssertNil(chat.activityLabel)
     }
     private var permission: JSONValue { ["approval_id": "permission", "status": "pending", "can_approve": true] }
+    func testPermissionIsNotACompletedToolResult() {
+        var write: JSONValue = ["type": "tool", "name": "write", "running": false, "approval": permission]
+        XCTAssertEqual(ToolActivityStatus.resolve(write), .pending)
+        write["approval"]["status"] = "approved"
+        XCTAssertEqual(ToolActivityStatus.resolve(write), .unconfirmed)
+        write["running"] = true
+        XCTAssertEqual(ToolActivityStatus.resolve(write), .running)
+        write["output"] = ["ok": true]
+        XCTAssertEqual(ToolActivityStatus.resolve(write), .running)
+        write["running"] = false
+        XCTAssertEqual(ToolActivityStatus.resolve(write), .succeeded)
+
+        let command: JSONValue = ["type": "tool", "name": "exec", "running": false, "output": ["exit_code": 0]]
+        XCTAssertEqual(ToolActivityStatus.group([write, command]), .succeeded)
+        XCTAssertEqual(ToolActivityStatus.group([]), .unconfirmed)
+        let cases: [(JSONValue, ToolActivityStatus)] = [
+            (["approval": permission], .pending), (["approval": ["status": "rejected"]], .failed),
+            (["user_input": ["status": "pending"]], .pending), (["status": "waiting_decision"], .pending),
+            (["running": .null], .unconfirmed), (["running": true], .running), (["partial": true], .unconfirmed),
+            (["output": [:]], .unconfirmed), (["output": "Saved"], .unconfirmed), (["output": ["content": "Saved"]], .unconfirmed),
+            (["output": ["isError": false]], .unconfirmed), (["output": ["structuredContent": ["ok": true]]], .succeeded),
+            (["output": ["ok": true, "isError": true]], .failed),
+            (["output": ["ok": true, "structuredContent": ["isError": true]]], .failed),
+            (["output": ["ok": true, "is_error": true]], .failed),
+            (["output": ["ok": true, "status": "failed"]], .failed), (["status": "cancelled"], .failed)
+        ]
+        for (changes, expected) in cases {
+            var other = write
+            for (key, value) in changes.object { other[key] = value }
+            XCTAssertEqual(ToolActivityStatus.resolve(other), expected, changes.pretty)
+            XCTAssertEqual(ToolActivityStatus.group([command, other]), expected, changes.pretty)
+        }
+    }
     private func snapshot(_ approval: JSONValue, run: String = "run") -> JSONValue {
         ["type": "runtime_snapshot", "session_id": "session", "snapshot": ["epoch": "epoch", "seq": 1,
          "current_run_view": ["run_id": .string(run), "status": "waiting_decision", "messages": [["approval": approval]]]]]
@@ -239,6 +272,63 @@ import XCTest
         XCTAssertTrue(chat.historyLoaded)
         XCTAssertTrue(chat.visibleTurns.isEmpty)
         XCTAssertNil(chat.historyFailure)
+    }
+    func testCompletedReplySurvivesRefreshFailureAndNextRun() async throws {
+        let chat = model()
+        defer { chat.queue.stop() }
+        let first = turn(1), second = turn(2)
+        let edited: JSONValue = ["turn_id": "turn-1", "turn_position": 1, "role": "assistant", "messages": [["type": "text", "content": "Edited"]]]
+        let recovered = try JSONValue.array([first, edited, second]).encoded
+        var reads = 0
+        StubURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/queue") == true { return (200, Data("{}".utf8)) }
+            XCTAssertEqual(request.url?.path, "/api/bots/bot/messages")
+            reads += 1
+            switch reads {
+            case 1, 4: return (200, Data("[]".utf8))
+            case 2: return (503, Data("{}".utf8))
+            default: return (200, recovered)
+            }
+        }
+        await chat.loadHistory()
+        let answer: JSONValue = ["id": 1, "type": "text", "content": "First reply"]
+        let result: JSONValue = ["id": 2, "type": "tool", "running": false, "output": ["ok": true]]
+        let file: JSONValue = ["id": 3, "type": "attachments", "attachments": [["name": "note.txt"]]]
+        await chat.handle(["type": "runtime_snapshot", "snapshot": ["epoch": "e", "seq": 1, "current_run_view": [
+            "run_id": "one", "status": "running", "turn_id": "turn-1", "request_user_turn": first,
+            "messages": [answer, result, file, ["id": 4, "type": "tool", "approval": permission],
+                         ["id": 5, "type": "tool", "user_input": ["status": "pending"]]]
+        ]]])
+        await chat.handle(["type": "runtime_delta", "epoch": "e", "seq": 2, "delta": ["run": ["status": "completed"]]])
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertTrue(chat.history.isEmpty)
+        XCTAssertEqual(chat.visibleTurns.last?["messages"], .array([answer, result, file]))
+
+        await chat.handle(["type": "runtime_delta", "epoch": "e", "seq": 3, "delta": ["run": [
+            "run_id": "two", "status": "running", "turn_id": "turn-2", "request_user_turn": second
+        ]]])
+        XCTAssertEqual(chat.visibleTurns.map(\.chatTurnID), ["turn-1|user", "turn-1|assistant", "turn-2|user"])
+        XCTAssertEqual(chat.visibleTurns.first { $0["role"] == "assistant" }?["messages"], .array([answer, result, file]))
+        await chat.handle(["type": "runtime_delta", "epoch": "e", "seq": 4, "delta": ["run": ["status": "completed"],
+            "message_appends": [["id": 1, "type": "text", "content": "Second reply"]]]])
+        XCTAssertEqual(reads, 3)
+        XCTAssertNil(chat.historyFailure)
+        XCTAssertEqual(chat.visibleTurns, [first, edited, second])
+        await chat.loadHistory()
+        XCTAssertTrue(chat.visibleTurns.isEmpty)
+    }
+    func testFailedReplyRetainsErrorButNotAnUnfinishedAnswer() async {
+        let chat = model()
+        defer { chat.queue.stop() }
+        StubURLProtocol.handler = { _ in (503, Data("{}".utf8)) }
+        let error: JSONValue = ["id": 2, "type": "error", "content": "Run failed"]
+        await chat.handle(["type": "runtime_snapshot", "snapshot": ["seq": 1, "current_run_view": [
+            "run_id": "one", "status": "running", "turn_id": "turn-1",
+            "messages": [["id": 1, "type": "text", "content": "Not final"]]
+        ]]])
+        await chat.handle(["type": "runtime_delta", "seq": 2, "delta": ["run": ["status": "failed"], "message_upserts": [error]]])
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertEqual(chat.visibleTurns.last?["messages"], .array([error]))
     }
     func testLoadingOlderMessagesDoesNotChangeLatestTurnOrDuplicateBoundary() async throws {
         let chat = model()

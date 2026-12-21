@@ -8,6 +8,73 @@ extension JSONValue {
     }
 }
 
+enum ToolActivityStatus: Equatable {
+    case pending, running, failed, succeeded, unconfirmed
+
+    var symbol: String? {
+        switch self {
+        case .pending: return "clock"
+        case .unconfirmed: return "wrench.and.screwdriver"
+        case .running: return nil // Show a progress indicator.
+        case .failed: return "exclamationmark.circle"
+        case .succeeded: return "checkmark"
+        }
+    }
+
+    static func group(_ messages: [JSONValue]) -> Self {
+        let states = messages.map(resolve)
+        if states.contains(.failed) { return .failed }
+        if states.contains(.running) { return .running }
+        if states.contains(.pending) { return .pending }
+        return !states.isEmpty && states.allSatisfy { $0 == .succeeded } ? .succeeded : .unconfirmed
+    }
+
+    private static let failures: Set<String> = [
+        "error", "failed", "failure", "rejected", "denied", "expired", "aborted", "killed",
+        "cancelled", "canceled", "timeout", "timed_out"
+    ]
+    private static let success: Set<String> = ["ok", "success", "succeeded"]
+    private static let terminal = success.union(["done", "complete", "completed", "submitted"])
+
+    static func resolve(_ message: JSONValue) -> Self {
+        let approval = message["approval"], input = message["user_input"]
+        let output = message["output"]
+        let results = [output, output["structuredContent"], output["structured_content"]]
+        let fields = [message, message["background_task"]] + results
+        func status(_ value: JSONValue) -> String {
+            value["status"].string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        for field in fields + [approval, input] where !field.isNull {
+            let error = field["error"]
+            if failures.contains(status(field)) || field["isError"].bool || field["is_error"].bool
+                || field["ok"] == false || field["success"] == false || field["exit_code"].number != 0
+                || (!error.isNull && error != false && error != "") { return .failed }
+        }
+
+        // A permission or question pauses execution; resolving it isn't a tool result.
+        if status(approval) == "pending" || status(input) == "pending" || status(message) == "waiting_decision" { return .pending }
+        guard approval.isNull || status(approval) == "approved",
+              input.isNull || status(input) == "submitted" else { return .unconfirmed }
+        if fields.contains(where: { $0["running"].bool || status($0) == "running" }) { return .running }
+
+        // Memoh also sends running:false for requests and unfinished history rows.
+        // Require an affirmative result, never prose, a diff, or just a lack of errors.
+        let name = message["name"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard message["type"] == "tool", !name.isEmpty, message["running"] == false else { return .unconfirmed }
+        for field in fields where !field.isNull {
+            guard field["status"].isNull || terminal.contains(status(field)),
+                  !field["partial"].bool, !field["isPartial"].bool, !field["is_partial"].bool,
+                  field["done"] != false, field["completed"] != false else { return .unconfirmed }
+        }
+        let command = ["exec", "shell", "terminal"].contains(name)
+        let confirmed = results.contains {
+            $0["ok"] == true || $0["success"] == true || success.contains(status($0))
+                || (command && $0["exit_code"] == 0)
+        }
+        return confirmed ? .succeeded : .unconfirmed
+    }
+}
+
 struct RuntimeState {
     private(set) var snapshotRevision = 0
     var epoch = ""
@@ -36,7 +103,13 @@ struct RuntimeState {
         sequence = next
         let delta = event["delta"]
         if delta.object.keys.contains("current_run_view") { run = delta["current_run_view"] }
-        for (key, value) in delta["run"].object { run[key] = value }
+        // A partial update for a different run must not inherit the previous reply or controls.
+        let update = delta["run"]
+        let changedID = ["run_id", "turn_id"].contains { !update[$0].isNull && !run[$0].isNull && update[$0] != run[$0] }
+        if changedID || (!active && !run["status"].isNull && Self.isActive(update["status"].string)) {
+            run = .null
+        }
+        for (key, value) in update.object { run[key] = value }
         var messages = delta["reset_messages"].bool ? [] : run["messages"].array
         for append in delta["message_appends"].array {
             if let i = messages.firstIndex(where: { $0["id"] == append["id"] }) { messages[i]["content"] = .string(messages[i]["content"].string + append["content"].string) }
@@ -115,6 +188,7 @@ struct RuntimeState {
     private var lifetime: UUID? = UUID()
     private var isStopped: Bool { lifetime == nil }
     private var recentRead: UUID?
+    private var unreconciledTurns: [JSONValue] = []
     private var earlierRead: UUID?
     private struct HistoryBoundary: Equatable {
         let rowID: String
@@ -158,7 +232,7 @@ struct RuntimeState {
         let id = UUID()
         lifetime = id
         queue.start()
-        if historyFailure == nil { await loadHistory() }
+        if historyLoaded || historyFailure == nil { await loadHistory() }
         guard lifetime == id, canReadHistory else { return }
         await loadModels()
         guard lifetime == id, canReadHistory else { return }
@@ -314,6 +388,7 @@ struct RuntimeState {
                 failedEarlier = nil
             }
             historyFailure = nil
+            unreconciledTurns.removeAll()
             reconcilePending(with: page.filter { $0["role"] == "user" })
         }
     }
@@ -407,8 +482,11 @@ struct RuntimeState {
                     await writeApproval(response)
                 }
             }
-            // An idle subscription must not silently consume the reader's retry.
-            if !runtime.active, wasActive || type == "runtime_snapshot", historyFailure == nil {
+            // A run ending is a new read, not an idle subscription consuming the reader's retry.
+            if wasActive && !runtime.active {
+                if previousRun == runtime.run["run_id"] { retainTerminalReply() }
+                await loadHistory()
+            } else if type == "runtime_snapshot", !runtime.active, historyFailure == nil {
                 await loadHistory()
             }
         }
@@ -487,14 +565,39 @@ struct RuntimeState {
         if !modelID.isEmpty { value["model_id"] = .string(modelID) }
         do { try await reliableSend(value) } catch { self.error = error.localizedDescription }
     }
+    private var runtimeUsers: [JSONValue] {
+        let users = runtime.run["user_turns"].array
+        return users.isEmpty ? [runtime.run["request_user_turn"]].filter { !$0.isNull } : users
+    }
+    // Display only: never seed history, pagination, or send acknowledgments with live data.
+    private func retainTerminalReply() {
+        let id = runtime.run["turn_id"], status = runtime.run["status"]
+        guard !id.string.isEmpty, status == "completed" || status == "failed" else { return }
+        let messages = runtime.messages.filter {
+            guard $0["approval"]["status"] != "pending", $0["user_input"]["status"] != "pending",
+                  $0["status"] != "waiting_decision", !$0["running"].bool else { return false }
+            return status == "completed" || $0["type"] == "error"
+        }
+        unreconciledTurns.removeAll { $0["turn_id"] == id }
+        if let user = runtimeUsers.first(where: { $0["role"] == "user" && $0["turn_id"] == id }) {
+            unreconciledTurns.append(user)
+        }
+        if !messages.isEmpty {
+            unreconciledTurns.append(["turn_id": id, "role": "assistant", "messages": .array(messages)])
+        }
+    }
     var visibleTurns: [JSONValue] {
         var turns = history
-        let users = runtime.run["user_turns"].array.isEmpty ? [runtime.run["request_user_turn"]].filter { !$0.isNull } : runtime.run["user_turns"].array
-        for user in users + pending where !turns.contains(where: { $0["turn_id"] == user["turn_id"] && $0["role"] == "user" }) { turns.append(user) }
-        if !runtime.messages.isEmpty {
-            let live: JSONValue = ["turn_id": runtime.run["turn_id"], "role": "assistant", "messages": .array(runtime.messages)]
-            if let i = turns.firstIndex(where: { $0["turn_id"] == live["turn_id"] && $0["role"] == "assistant" }) { if runtime.active { turns[i] = live } }
-            else { turns.append(live) }
+        var overlay = unreconciledTurns
+        if runtime.active { overlay += runtimeUsers }
+        overlay += pending
+        if runtime.active, !runtime.messages.isEmpty {
+            overlay.append(["turn_id": runtime.run["turn_id"], "role": "assistant", "messages": .array(runtime.messages)])
+        }
+        for turn in overlay {
+            if let i = turns.firstIndex(where: { $0["turn_id"] == turn["turn_id"] && $0["role"] == turn["role"] }) {
+                if turn["role"] == "assistant" { turns[i] = turn }
+            } else { turns.append(turn) }
         }
         return turns
     }

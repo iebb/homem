@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [iPhone, iPhoneReading, iPad, iPadSplit, HomemVision]
+        check: [iPhone, iPhoneReading, iPad, iPadSplit, HomemMac, HomemVision]
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:

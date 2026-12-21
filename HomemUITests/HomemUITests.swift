@@ -264,7 +264,12 @@ final class HomemUITests: XCTestCase {
         else { app.buttons[name].firstMatch.tap() } // iPad uses a floating tab control.
     }
     @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
-        let screenshot = app.screenshot()
+        // A landscape XCUIApplication capture on the dedicated iPad can omit
+        // the trailing part of the chat. Use the full, fresh simulator display
+        // only for the synthetic run while the sample app is in front.
+        let wideSample = name.hasPrefix("Memoh-") && UIDevice.current.userInterfaceIdiom == .pad
+        guard !wideSample || app.state == .runningForeground else { return }
+        let screenshot = wideSample ? XCUIScreen.main.screenshot() : app.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         if name.hasPrefix("Release-") {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("homem-release-captures")
@@ -407,11 +412,22 @@ final class HomemUITests: XCTestCase {
             visible(heading)
             XCTAssertEqual(heading.label, "Kyoto · garden shortlist")
             let back = app.buttons["backToConversations"]
-            if back.exists { back.tap() } else { app.navigationBars.buttons["Chats"].firstMatch.tap() }
+            if back.exists {
+                back.tap()
+            } else {
+                // With the title in the reading column, UIKit labels the
+                // native return button Back rather than using a bar title.
+                let native = app.navigationBars.buttons.matching(NSPredicate(format: "label == 'Back' OR label == 'Chats' OR identifier == 'Back'")).firstMatch
+                let button = native.exists ? native : app.navigationBars.buttons.firstMatch
+                visible(button)
+                XCTAssertLessThan(button.frame.midX, app.frame.width / 3)
+                button.tap()
+            }
         }
         visible(garden)
         XCTAssertEqual(search.value as? String, query)
         XCTAssertEqual(rows.count, 1)
+        capture(app, "Memoh-Find-Returned")
         let clear = app.buttons.matching(identifier: "clearChatSearch").firstMatch
         visible(clear); clear.tap()
         visible(dates)
@@ -517,7 +533,10 @@ final class HomemUITests: XCTestCase {
         app.buttons["hideChatKeyboard"].tap()
         let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
         let earlier = app.buttons["loadEarlierMessages"]
-        for _ in 0..<12 where !earlier.isHittable { transcript.swipeDown(velocity: .fast) }
+        for _ in 0..<12 {
+            if earlier.isHittable { break }
+            transcript.swipeDown(velocity: .fast)
+        }
         visible(earlier)
         let boundary = app.staticTexts.matching(NSPredicate(format: "label == %@", "What is the budget for day 1?"))
         visible(boundary.firstMatch)
@@ -533,6 +552,8 @@ final class HomemUITests: XCTestCase {
         retry.tap()
         gone(retry)
         waitForCount("history:101", 2, in: app)
+        gone(app.descendants(matching: .any).matching(identifier: "earlierPageProgress").firstMatch)
+        XCTAssertFalse(retry.exists)
         visible(boundary.firstMatch)
         XCTAssertEqual(boundary.firstMatch.frame.midY, anchor, accuracy: 44, "Prepending lost the visible turn")
         let jump = app.buttons["jumpToLatest"]
@@ -549,11 +570,38 @@ final class HomemUITests: XCTestCase {
         capture(app, "Memoh-Recover-03-EarlierRestored")
         jump.tap()
         visible(latest)
+        XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+    }
+
+    @MainActor func testMemohRefresh() async throws {
+        // Test a failed latest-page refresh independently from scrolling to the
+        // first day. Retry must be reachable in place with the draft intact.
+        let app = memohApp("memoh-recover")
+        let budget = app.buttons["conversation_budget"]
+        visible(budget); budget.tap()
+        let first = app.buttons["retryLoadingMessages"]
+        visible(first); first.tap()
+        let latest = app.staticTexts["Friday still fits the budget."]
+        visible(latest)
+        let composer = app.textFields["messageComposer"]
+        let draft = "Compare Friday too"
+        enterDraft(draft, in: composer)
+        app.buttons["hideChatKeyboard"].tap()
         try await advance("refresh")
         waitForCount("history:latest", 3, in: app)
-        visible(latest)
+        visible(first); visible(latest); visible(composer)
+        XCTAssertLessThanOrEqual(latest.frame.maxY, first.frame.minY)
+        XCTAssertLessThanOrEqual(first.frame.maxY, composer.frame.minY)
         XCTAssertEqual(composer.value as? String, draft)
-        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0, "A read must never send, queue, retry a turn or approve")
+        capture(app, "Memoh-Refresh-01-Retry")
+        first.tap()
+        waitForCount("history:latest", 4, in: app)
+        gone(first); visible(latest)
+        XCTAssertEqual(try app.fixtureRequestCount("history:101"), 0)
+        XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+        capture(app, "Memoh-Refresh-02-Restored")
     }
 
     @MainActor func testMemohRead() async throws {
@@ -579,7 +627,10 @@ final class HomemUITests: XCTestCase {
         visible(app.staticTexts["Keep the original folder until review."])
         XCTAssertFalse(jump.exists)
         let connections = try app.fixtureRequestCount("connections:first")
-        for _ in 0..<5 where !region.isHittable { transcript.swipeDown() }
+        for _ in 0..<5 {
+            if region.isHittable { break }
+            transcript.swipeDown()
+        }
         visible(region)
         // Read near the top so the row also fits in the shorter keyboard viewport.
         let dy = transcript.frame.minY + 116 - region.frame.midY
@@ -637,8 +688,11 @@ final class HomemUITests: XCTestCase {
 
     /// Plain jump and live following can run independently of table and keyboard checks.
     @MainActor func testMemohJump() async throws {
-        let app = memohApp("memoh-read")
+        // Exercise the ordinary jump with larger text in dark appearance;
+        // the separate keyboard/table test covers the default sizes.
+        let app = memohApp("memoh-read", largeDark: true)
         let studio = app.buttons["conversation_studio"]
+        if studio.waitForExistence(timeout: 10), !studio.isHittable { app.buttons["conversation_welcome"].swipeUp() }
         visible(studio); studio.tap()
         let latest = app.staticTexts["Keep the original folder until review."]
         let jump = app.buttons["jumpToLatest"]
@@ -734,7 +788,15 @@ final class HomemUITests: XCTestCase {
         }
         jump.tap()
         visible(approval); gone(jump)
+        visible(decline); visible(stop); visible(composer)
+        let original = app.staticTexts["May I save the comparison in Studio?"]
+        visible(original)
+        XCTAssertFalse(context.exists)
+        XCTAssertTrue(approval.isEnabled && decline.isEnabled)
+        XCTAssertEqual(app.buttons.matching(identifier: "Allow once").count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "Decline").count, 1)
         XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+        capture(app, prefix + "-03-AfterJump")
         menu.tap(); app.buttons["Chat only"].tap()
         gone(divider)
     }

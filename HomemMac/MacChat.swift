@@ -307,10 +307,18 @@ struct MacMessage: View {
             case "text" where assistant: ChatReplyView(text: message["content"].string, isFinal: isFinal).equatable()
             case "reasoning": DisclosureGroup("Thinking".localized) { MacMarkdown(text: message["content"].string).foregroundStyle(.secondary) }.font(.callout)
             case "tool":
+                let status = ToolActivityStatus.resolve(message)
                 DisclosureGroup {
                     if !message["input"].isNull { MacCode(text: ToolCodeContent(message["input"]).text, language: "json") }
                     if !message["output"].isNull { MacCode(text: ToolCodeContent(message["output"]).text, language: "json") }
-                } label: { Label(message["name"].string.nonEmpty ?? "Tool activity".localized, systemImage: message["running"].bool ? "gearshape" : "checkmark").font(.caption).foregroundStyle(.secondary) }
+                } label: {
+                    Label {
+                        Text(message["name"].string.nonEmpty ?? "Tool activity".localized)
+                    } icon: {
+                        if let symbol = status.symbol { Image(systemName: symbol) }
+                        else { ProgressView().controlSize(.mini) }
+                    }.font(.caption).foregroundStyle(status == .failed ? .orange : .secondary)
+                }
             case "error": Text(message["content"].string).foregroundStyle(.red)
             default: if !message["content"].string.isEmpty { MacMarkdown(text: message["content"].string) }
             }

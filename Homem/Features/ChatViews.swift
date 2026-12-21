@@ -8,11 +8,9 @@ struct ConversationsView: View {
     @Environment(\.openWindow) private var openWindow
     #endif
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.appAccent) private var accent
     @Environment(AppStore.self) private var store
     @State private var directory = ChatDirectory()
-    @State private var columnWidth: CGFloat = 0
     @State private var selection: ChatDestination?
     @State private var selectionScope: ChatDirectory.Scope?
     @State private var newChat = false
@@ -32,15 +30,6 @@ struct ConversationsView: View {
     }
     private var scope: ChatDirectory.Scope? { ChatDirectory.Scope(store) }
     private var agentName: String { store.selectedBot?.title ?? "Choose an agent".localized }
-    private var showsToolbarNames: Bool {
-        guard !usesSidebar, !typeSize.isAccessibilitySize, !needsCompactBackControl else { return false }
-        let font = UIFont.preferredFont(forTextStyle: .subheadline)
-        let names = [store.pickerIdentity, agentName].reduce(CGFloat.zero) {
-            $0 + ($1 as NSString).size(withAttributes: [.font: font]).width
-        }
-        // Reserve the two identities, their chevrons, compose and native toolbar margins.
-        return names * 1.1 + 2 * Theme.toolbarAvatarSize + Theme.controlSize + 108 <= columnWidth
-    }
     private var needsCompactBackControl: Bool {
         #if HOMEM_DUO_SDK
         if #available(iOS 27.1, *) { return sizeClass != .regular }
@@ -178,7 +167,6 @@ struct ConversationsView: View {
             directoryRows
         }
         .background(Theme.canvas)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
         #if !os(visionOS)
         .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
         #endif
@@ -186,12 +174,11 @@ struct ConversationsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                WorkspacePickerMenu(showsName: showsToolbarNames)
+                WorkspacePickerMenu()
             }.adaptiveAvatarPlacement()
             if !usesSidebar {
                 ToolbarItem(placement: .topBarLeading) {
-                    AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }),
-                                    showsName: showsToolbarNames)
+                    AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }))
                 }.adaptiveAvatarPlacement()
             }
             ToolbarItem(placement: .topBarTrailing) { composeButton }
@@ -239,6 +226,8 @@ struct ConversationsView: View {
             }
         }
         .modifier(ConversationListStyle(isSidebar: usesSidebar))
+        .tint(usesSidebar && (accent == Theme.accent(for: "system") || accent == .blue)
+              ? Color(red: 0, green: 98/255, blue: 201/255) : accent)
         .scrollContentBackground(.hidden).background(Theme.canvas)
         .dismissKeyboardOnScroll()
         .refreshable {
@@ -279,12 +268,12 @@ struct ConversationsView: View {
                 Text("Chats".localized).font(.largeTitle.bold())
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("chatsHeading")
             }
-            if !showsToolbarNames {
-                (Text(verbatim: store.pickerIdentity).foregroundColor(.replySecondary) + Text(" · ").foregroundColor(.replySecondary)
-                    + Text(verbatim: agentName).fontWeight(.semibold))
-                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHidden(true) // Each picker already speaks its current value.
-            }
+            // Native toolbars can collapse the labels to two initials even when
+            // their ideal size fits. Keep a single readable line in the column.
+            (Text(verbatim: store.pickerIdentity).foregroundColor(.replySecondary) + Text(" · ").foregroundColor(.replySecondary)
+                + Text(verbatim: agentName).fontWeight(.semibold))
+                .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(true) // Each picker already speaks its current value.
             if let scope, scope == directory.scope {
                 ChatTitleSearch(query: $directory.query)
             }
@@ -299,7 +288,8 @@ struct ConversationsView: View {
         let destination = ChatDestination(botID: bot.id, sessionID: session.id, title: session.title, botName: bot.title)
         let inset = usesSidebar ? 12 : Theme.gutter
         return conversationLink(destination) {
-            ChatDirectoryRow(session: session, working: directory.activity.running.contains(session.id), sidebar: usesSidebar)
+            ChatDirectoryRow(session: session, working: directory.activity.running.contains(session.id),
+                             sidebar: usesSidebar, selected: conversationSelection.wrappedValue?.sessionID == session.id)
         }
         .listRowInsets(EdgeInsets(top: 0, leading: inset, bottom: 0, trailing: inset))
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
@@ -531,6 +521,7 @@ struct ChatContent: View {
     @FocusState private var composerFocused: Bool
     @State private var voice = VoiceRecorder()
     @State private var sentFirstMessage = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var chatGutter = Theme.gutter
     @State private var reading = TranscriptPosition()
     @State private var compactTranscript = false
@@ -699,7 +690,10 @@ struct ChatContent: View {
             }
             .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Add attachment".localized)
             let destinationLabel = AppLocalization.format("Message %@…", destination.botName)
-            TextField(compactJump && chatGutter == 16 ? "Message".localized : destinationLabel, text: $model.draft, axis: .vertical)
+            let shortHint = chatGutter == 16 || typeSize.isAccessibilitySize || (compactJump && reading.showsJump)
+            let hint = shortHint ? "Message".localized : destinationLabel
+            TextField(destinationLabel, text: $model.draft,
+                      prompt: Text(verbatim: hint).foregroundColor(.replySecondary), axis: .vertical)
                 .accessibilityLabel(destinationLabel)
                 .font(.body).lineLimit(1...(compactJump ? 2 : 7)).padding(.vertical, 8).frame(minHeight: Theme.controlSize)
                 .focused($composerFocused).accessibilityIdentifier("messageComposer")
@@ -997,6 +991,20 @@ struct ApprovalView: View {
     let model: ChatModel
     var question: String? = nil
     @Environment(\.dockedApprovalID) private var dockedID
+    @Environment(\.self) private var environment
+    @Environment(\.appAccent) private var accent
+    private var approvalTint: Color {
+        guard accent == Theme.accent(for: "system") || accent == .blue else { return accent }
+        return environment.colorScheme == .dark
+            ? Color(red: 103/255, green: 179/255, blue: 1)
+            : Color(red: 0, green: 98/255, blue: 201/255)
+    }
+    private var declineInk: Color {
+        if environment.colorSchemeContrast == .increased { return .primary }
+        return environment.colorScheme == .dark
+            ? Color(red: 1, green: 145/255, blue: 136/255)
+            : Color(red: 176/255, green: 32/255, blue: 28/255)
+    }
     private var title: some View {
         VStack(alignment: .leading, spacing: 2) {
             Label("Permission requested".localized, systemImage: "hand.raised").font(.subheadline.weight(.semibold))
@@ -1039,8 +1047,14 @@ struct ApprovalView: View {
         }
     }
     @ViewBuilder private var decisions: some View {
-        Button { respond("approve") } label: { decisionLabel("Allow once") }.buttonStyle(.borderedProminent)
-        Button(role: .destructive) { respond("reject") } label: { decisionLabel("Decline") }.buttonStyle(.bordered)
+        let color = approvalTint.resolve(in: environment)
+        let luminance = 0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        Button { respond("approve") } label: {
+            decisionLabel("Allow once").foregroundStyle(luminance > 0.179 ? Color.black : Color.white)
+        }.buttonStyle(.borderedProminent).tint(approvalTint)
+        Button(role: .destructive) { respond("reject") } label: {
+            decisionLabel("Decline").foregroundStyle(declineInk)
+        }.buttonStyle(.bordered).tint(Color.secondary)
     }
     private func decisionLabel(_ key: String) -> some View {
         Text(key.localized).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)

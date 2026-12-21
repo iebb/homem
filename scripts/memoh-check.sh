@@ -10,19 +10,12 @@ destination=''
 case "$lane" in
   iPhone)
     selectors=(
-      HomemUITests/HomemUITests/testMemohBaseline
+      HomemTests/ChatHistoryTests
+      HomemTests/TranscriptPositionTests
       HomemUITests/HomemUITests/testMemohFind
-      HomemUITests/HomemUITests/testMemohChatRetries
-      HomemUITests/HomemUITests/testMemohSwitch
     ) ;;
-  iPhoneReading)
-    selectors=(
-      HomemUITests/HomemUITests/testMemohRecover
-      HomemUITests/HomemUITests/testMemohRead
-      HomemUITests/HomemUITests/testMemohJump
-      HomemUITests/HomemUITests/testMemohLargeDark
-    ) ;;
-  iPad) selectors=(HomemUITests/HomemUITests/testMemohFind HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump) ;;
+  iPhoneReading) selectors=(HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump) ;;
+  iPad) selectors=(HomemUITests/HomemUITests/testMemohRecover HomemUITests/HomemUITests/testMemohRefresh) ;;
   iPadSplit) selectors=(HomemUITests/HomemUITests/testMemohSplit HomemUITests/HomemUITests/testMemohSplitLarge) ;;
   Before) selectors=(HomemUITests/HomemUITests/testMemohBaseline) ;;
   HomemMac)    destination='platform=macOS' ;;
@@ -130,8 +123,19 @@ PY
   for selector in "${selectors[@]}"; do only+=("-only-testing:$selector"); done
   result="$work/tests.xcresult"
   if ! xcodebuild test "${common[@]}" -scheme Homem -destination "platform=iOS Simulator,id=$device" \
-       -parallel-testing-enabled NO -resultBundlePath "$result" -collect-test-diagnostics never \
-       CODE_SIGN_IDENTITY=- "${only[@]}" >"$work/xcode.log" 2>&1; then
+       -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 480 \
+       -maximum-test-execution-time-allowance 600 -resultBundlePath "$result" -collect-test-diagnostics never \
+       CODE_SIGN_IDENTITY=- "${only[@]}" 2>&1 | python3 -u -c '
+import re, sys
+# Emit only the selected scenario names, never UI values or runner diagnostics.
+allowed = {name.rsplit("/", 1)[-1] for name in sys.argv[2:]}
+with open(sys.argv[1], "wb") as private:
+    for line in sys.stdin.buffer:
+        private.write(line)
+        found = re.search(rb"Test Case .*?\b(testMemoh\w+)\b.*? (started|passed|failed)\b", line)
+        if found and found[1].decode() in allowed:
+            print(found[1].decode(), found[2].decode())
+' "$work/xcode.log" "${selectors[@]}" >&3; then
     status=1
   fi
   # Export even on failure. A missing summary must not prevent recovery of screenshots.
@@ -151,6 +155,11 @@ from pathlib import Path
 work, report = map(Path, sys.argv[1:3])
 lane = sys.argv[3]
 expected = {s.split('/')[-1] for s in sys.argv[4:] if s}
+if 'ChatHistoryTests' in expected:
+    expected.update({'testPermissionIsNotACompletedToolResult', 'testCompletedReplySurvivesRefreshFailureAndNextRun', 'testFailedReplyRetainsErrorButNotAnUnfinishedAnswer',
+                     'testReconnectTapIsNeverEnqueuedAndDoubleTapWritesOnlyOnce',
+                     'testApprovalNeedsFreshSnapshotCurrentPermissionAndValidOption',
+                     'testApprovalLocksBothActionsAndReplaysOnlyAfterMatchingSnapshot'})
 ui = {s for s in expected if s.startswith('testMemoh')}
 phrases = ('cannot find', 'no such module', 'has no member', 'cannot convert', 'missing argument',
            'ambiguous use', 'does not conform', 'cannot infer', 'could not resolve package dependencies',
@@ -218,7 +227,7 @@ while nodes:
     nodes.extend(node.get('children', []))
     if node.get('nodeType') == 'Test Case':
         test = re.search(r'\b(test[A-Za-z0-9_]+)\b', node.get('name', ''))
-        if test and test[1] in ui and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
+        if test and test[1] in expected and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
             print(test[1] + ': ' + node['result'])
     seen.update(re.findall(r'\w+', node.get('nodeIdentifier', '') + ' ' + node.get('name', '')))
 missing = expected - seen

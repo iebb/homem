@@ -120,6 +120,12 @@ struct TranscriptReader<Row: View>: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 trackedScroll(turns)
+                // Keep a failed background refresh reachable without making someone
+                // scroll past the entire conversation to retry or losing their draft.
+                if !turns.isEmpty, model.historyFailure != nil {
+                    if model.loadingRecent { loading.frame(minHeight: touchTarget) }
+                    else { retry(older: false).padding(.horizontal, gutter) }
+                }
                 if let message = model.error {
                     Label(message.localized, systemImage: "exclamationmark.circle")
                         .font(.callout).foregroundStyle(.primary)
@@ -155,7 +161,7 @@ struct TranscriptReader<Row: View>: View {
         let transcript = ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if model.loadingEarlier {
-                    loading.frame(minHeight: touchTarget)
+                    loading.frame(minHeight: touchTarget).accessibilityIdentifier("earlierPageProgress")
                 } else if model.earlierFailure != nil {
                     retry(older: true)
                 } else if model.hasMore {
@@ -166,7 +172,7 @@ struct TranscriptReader<Row: View>: View {
                     .accessibilityIdentifier("loadEarlierMessages")
                     .frame(maxWidth: .infinity)
                 }
-                if model.historyFailure != nil && !model.loadingRecent { retry(older: false) }
+                if turns.isEmpty, model.historyFailure != nil, !model.loadingRecent { retry(older: false) }
                 if turns.isEmpty, !model.active {
                     if model.loadingRecent || (!model.historyLoaded && model.historyFailure == nil) {
                         loading
