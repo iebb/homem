@@ -283,14 +283,14 @@ struct ChatDirectoryRow: View {
     private var metadataFont: Font { .footnote }
     private var verticalInset: CGFloat { sidebar ? 8 : 12 }
     #endif
-    private var secondary: Color {
-        // Native sidebar text reverses automatically for the active selection
-        // and returns to label color when keyboard focus moves to the draft.
-        if (sidebar && selected) || contrast == .increased { return .primary }
+    private var secondary: AnyShapeStyle {
+        // A concrete Color.primary remains black even in a blue selection.
+        // Match the title’s inherited style for both focused and inactive rows.
+        if (sidebar && selected) || contrast == .increased { return AnyShapeStyle(HierarchicalShapeStyle.primary) }
         #if os(iOS)
-        return appearance == .dark ? Color(red: 0.77, green: 0.77, blue: 0.81) : Color(red: 0.36, green: 0.36, blue: 0.40)
+        return AnyShapeStyle(appearance == .dark ? Color(red: 0.77, green: 0.77, blue: 0.81) : Color(red: 0.36, green: 0.36, blue: 0.40))
         #else
-        return .secondary
+        return AnyShapeStyle(Color.secondary)
         #endif
     }
     private var runtime: ChatAgentType { .session(session.value) }

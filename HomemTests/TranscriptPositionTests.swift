@@ -54,6 +54,37 @@ final class TranscriptPositionTests: XCTestCase {
         XCTAssertNotEqual(state.jumpRevision, state.followRevision)
     }
 
+    func testLongJumpCoalescesIntermediateEstimatesAndFollowsSubsequentGrowth() {
+        var state = browsing()
+        state.measure(.init(height: 4512, viewport: 460, gap: 3900), knownTurns: [])
+        state.jump()
+        let target = state.followRevision
+        XCTAssertEqual(state.longJumpRevision, target)
+        for height in [4610, 4522, 4610, 4512] {
+            state.measure(.init(height: CGFloat(height), viewport: 504, gap: 1020), knownTurns: [])
+        }
+        XCTAssertEqual(state.followRevision, target)
+        XCTAssertTrue(state.following)
+        state.measure(.init(height: 4512, viewport: 504, gap: 0), knownTurns: [])
+        state.measure(.init(height: 4560, viewport: 504, gap: 48), knownTurns: [])
+        XCTAssertEqual(state.followRevision, target + 1)
+        XCTAssertTrue(state.following)
+        state.movement(true)
+        state.measure(.init(height: 4560, viewport: 504, gap: 3900), knownTurns: [])
+        XCTAssertTrue(state.showsJump)
+    }
+
+    func testReaderCanInterruptDistantJump() {
+        var state = browsing()
+        state.measure(.init(height: 4300, viewport: 460, gap: 3750), knownTurns: [])
+        state.jump()
+        state.movement(true)
+        state.measure(.init(height: 4310, viewport: 504, gap: 3620), knownTurns: [])
+        state.movement(false)
+        XCTAssertFalse(state.following)
+        XCTAssertTrue(state.showsJump)
+    }
+
     func testOnlyDistinctLiveTextTriggersNewReply() {
         var state = browsing()
         state.observe(reply("studio", 5), after: reply("studio", 4))

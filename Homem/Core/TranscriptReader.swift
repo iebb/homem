@@ -7,10 +7,12 @@ struct TranscriptViewport: Equatable {
     let height: CGFloat
     let viewport: CGFloat
     let edge: Edge
+    let distant: Bool
 
     init(height: CGFloat, viewport: CGFloat, gap: CGFloat) {
         self.height = height.rounded()
         self.viewport = viewport.rounded()
+        distant = gap > 3 * viewport && height > viewport
         edge = height <= viewport + 1 || gap <= 4 ? .end : gap > 8 ? .away : .nearby
     }
 }
@@ -23,6 +25,8 @@ struct TranscriptPosition {
     private(set) var followRevision = 0
     private(set) var newReply = false
     private(set) var jumpRevision = 0
+    private(set) var longJumpRevision = 0
+    private var seekingEnd = false
     var showsJump: Bool { !following && last?.edge != .end }
     private var last: TranscriptViewport?
     private var known = Set<String>()
@@ -30,6 +34,7 @@ struct TranscriptPosition {
     mutating func movement(_ active: Bool) {
         guard moving != active else { return }
         moving = active
+        if active { seekingEnd = false }
         if !active, following, last?.edge != .end { followRevision &+= 1 }
     }
 
@@ -37,7 +42,11 @@ struct TranscriptPosition {
         guard view.viewport > 0, view != last else { return }
         let resized = last?.height != view.height || last?.viewport != view.viewport
         last = view
+        // As a distant jump materializes the last rows, LazyVStack updates its
+        // estimates. Do not issue another scroll for each intermediate size.
+        if seekingEnd && !moving && view.edge != .end { return }
         if view.edge == .end {
+            seekingEnd = false
             // If dismissing the keyboard merely uncovers the last line, hide
             // the button without turning following on behind the reader’s back.
             if !following, moving || !resized { resume() }
@@ -68,9 +77,14 @@ struct TranscriptPosition {
     mutating func jump() {
         resume()
         jumpRevision = followRevision
+        if last?.distant == true {
+            longJumpRevision = jumpRevision
+            seekingEnd = !moving
+        }
     }
 
     mutating func resume() {
+        seekingEnd = false
         following = true
         newReply = false
         known.removeAll()
@@ -143,7 +157,9 @@ struct TranscriptReader<Row: View>: View {
                 guard position.followRevision != 0 else { return }
                 await Task.yield()
                 guard !Task.isCancelled, position.following, !position.moving else { return }
-                let animate = !reduceMotion && position.jumpRevision == position.followRevision
+                let direct = position.longJumpRevision == position.followRevision
+                if #available(iOS 18, macOS 15, visionOS 2, *), direct { return }
+                let animate = !direct && !reduceMotion && position.jumpRevision == position.followRevision
                 var transaction = Transaction(animation: animate ? .easeOut(duration: 0.20) : nil)
                 transaction.disablesAnimations = !animate
                 withTransaction(transaction) { proxy.scrollTo(bottom, anchor: .bottom) }
@@ -210,7 +226,8 @@ struct TranscriptReader<Row: View>: View {
 
         if #available(iOS 18, macOS 15, visionOS 2, *) {
             transcript
-                .modifier(TranscriptAnchor(following: position.following, moving: position.moving))
+                .modifier(TranscriptAnchor(following: position.following, moving: position.moving,
+                                           longJumpRevision: position.longJumpRevision))
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .onScrollPhaseChange { _, phase in
                     position.movement(phase == .interacting || phase == .decelerating)
@@ -355,11 +372,20 @@ private struct TranscriptRowGeometry: View {
 private struct TranscriptAnchor: ViewModifier {
     let following: Bool
     let moving: Bool
+    let longJumpRevision: Int
     @State private var scroll = ScrollPosition(idType: String.self)
     @State private var visible: [String: TranscriptMark] = [:]
     func body(content: Content) -> some View {
         content
             .scrollPosition($scroll, anchor: .top)
+            .onChange(of: longJumpRevision) { _, _ in
+                guard following, !moving else { return }
+                // Use the same controller as prepend correction. An edge target
+                // survives the release of offscreen rows during a long jump.
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { scroll.scrollTo(edge: .bottom) }
+            }
             .onPreferenceChange(TranscriptRows.self) { rows in
                 let previous = visible
                 visible = rows

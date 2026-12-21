@@ -15,7 +15,8 @@ case "$lane" in
       HomemUITests/HomemUITests/testMemohFind
     ) ;;
   iPhoneReading) selectors=(HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump) ;;
-  iPad) selectors=(HomemUITests/HomemUITests/testMemohRecover HomemUITests/HomemUITests/testMemohRefresh) ;;
+  iPad) selectors=(HomemTests/TranscriptPositionTests HomemUITests/HomemUITests/testMemohRecover) ;;
+  iPadRefresh) selectors=(HomemUITests/HomemUITests/testMemohRefresh) ;;
   iPadSplit) selectors=(HomemUITests/HomemUITests/testMemohSplit HomemUITests/HomemUITests/testMemohSplitLarge) ;;
   Before) selectors=(HomemUITests/HomemUITests/testMemohBaseline) ;;
   HomemMac)    destination='platform=macOS' ;;
@@ -160,6 +161,8 @@ if 'ChatHistoryTests' in expected:
                      'testReconnectTapIsNeverEnqueuedAndDoubleTapWritesOnlyOnce',
                      'testApprovalNeedsFreshSnapshotCurrentPermissionAndValidOption',
                      'testApprovalLocksBothActionsAndReplaysOnlyAfterMatchingSnapshot'})
+if lane == 'iPad':
+    expected.add('testLongJumpCoalescesIntermediateEstimatesAndFollowsSubsequentGrowth')
 ui = {s for s in expected if s.startswith('testMemoh')}
 phrases = ('cannot find', 'no such module', 'has no member', 'cannot convert', 'missing argument',
            'ambiguous use', 'does not conform', 'cannot infer', 'could not resolve package dependencies',
