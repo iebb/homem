@@ -7,17 +7,14 @@ struct ConversationsView: View {
     #if os(visionOS)
     @Environment(\.openWindow) private var openWindow
     #endif
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var activity = ConversationActivity()
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.appAccent) private var accent
     @Environment(AppStore.self) private var store
-    @State private var sessions: [Record] = []
-    @State private var search = ""
-    @State private var loading = false
-    @State private var error: String?
-    @State private var cursor = ""
+    @State private var directory = ChatDirectory()
+    @State private var columnWidth: CGFloat = 0
     @State private var selection: ChatDestination?
+    @State private var selectionScope: ChatDirectory.Scope?
     @State private var newChat = false
     @State private var rename: Record?
     @State private var newTitle = ""
@@ -27,15 +24,22 @@ struct ConversationsView: View {
     @State private var macNavigationPath = NavigationPath()
     private var showsChats: Bool { (macSection?.wrappedValue ?? .chats) == .chats }
     private var currentConversation: ChatDestination? {
-        guard let selection else { return nil }
+        guard let selection, selectionScope == scope else { return nil }
         return store.chatWorkspace(for: selection.botID, windowID: workspaceSceneID).snapshot.conversation ?? selection
     }
     private var macDetailTitle: String {
         showsChats ? (currentConversation?.title ?? "") : (macSection?.wrappedValue.title.localized ?? "")
     }
-    private var activityScope: String {
-        store.connectionID.uuidString + "|" + (store.selectedBot?.id ?? "") + "|"
-            + sessions.map(\.id).sorted().joined(separator: ",") + "|" + String(scenePhase == .background)
+    private var scope: ChatDirectory.Scope? { ChatDirectory.Scope(store) }
+    private var agentName: String { store.selectedBot?.title ?? "Choose an agent".localized }
+    private var showsToolbarNames: Bool {
+        guard !usesSidebar, !typeSize.isAccessibilitySize, !needsCompactBackControl else { return false }
+        let font = UIFont.preferredFont(forTextStyle: .subheadline)
+        let names = [store.workspaceName, agentName].reduce(CGFloat.zero) {
+            $0 + ($1 as NSString).size(withAttributes: [.font: font]).width
+        }
+        // Reserve the two identities, their chevrons, compose and native toolbar margins.
+        return names * 1.1 + 2 * Theme.toolbarAvatarSize + Theme.controlSize + 108 <= columnWidth
     }
     private var needsCompactBackControl: Bool {
         #if HOMEM_DUO_SDK
@@ -52,30 +56,31 @@ struct ConversationsView: View {
     }
     private var conversationSelection: Binding<ChatDestination?> {
         Binding(get: {
-            showsChats ? selection : nil
+            showsChats && selectionScope == scope ? selection : nil
         }, set: { value in
+            selectionScope = scope
             selection = value
             if value != nil { macSection?.wrappedValue = .chats }
         })
     }
     var body: some View {
+        let scope = scope
         navigation
-        .task(id: activityScope) {
-            await activity.watch(api: scenePhase == .background ? nil : store.api,
-                                 botID: store.selectedBot?.id ?? "", sessionIDs: sessions.map(\.id))
-        }
-        .task(id: store.selectedBot?.id) {
-            sessions = []; cursor = ""; error = nil; search = ""
-            if selection?.botID != store.selectedBot?.id {
-                // Preserve the saved pane layout without automatically opening its chat.
-                // A newly created conversation already selects its matching bot and
-                // should still open immediately after sending the first message.
-                selection = nil
-                compactColumn = .sidebar
-                columnVisibility = .all
+            .modifier(ChatDirectoryActivity(directory: directory))
+            .task(id: scope) {
+                guard !Task.isCancelled, scope == ChatDirectory.Scope(store) else { return }
+                if directory.scope != scope {
+                    rename = nil; newTitle = ""; deletion = nil
+                    // Preserve pane layout, but never restore an old selection into a
+                    // different context. A just-created chat already has its new scope.
+                    if selectionScope != scope {
+                        selection = nil
+                        compactColumn = .sidebar
+                        columnVisibility = .all
+                    }
+                }
+                await directory.activate(in: store)
             }
-            await load()
-        }
     }
     private var navigation: some View {
         #if os(visionOS)
@@ -131,7 +136,7 @@ struct ConversationsView: View {
         #endif
     }
     @ViewBuilder private var conversationDetail: some View {
-        if let selection {
+        if let selection, selectionScope == scope {
             ChatScreen(destination: selection, showsAgentSwitcher: true).id(selection.botID)
                 .navigationBarBackButtonHidden(needsCompactBackControl)
                 .toolbar {
@@ -179,112 +184,120 @@ struct ConversationsView: View {
                 }
             }
             #endif
-            if let error = error ?? store.error { ErrorBanner(message: error) { Task { await load() } } }
-            Section {
-                ForEach(sessions.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { session in
-                    let destination = ChatDestination(botID: store.selectedBot?.id ?? "", sessionID: session.id, title: session.title, botName: store.selectedBot?.title ?? "Agent")
-                    conversationLink(destination) {
-                        HStack(alignment: .top, spacing: 12) {
-                            AgentAvatar(name: store.selectedBot?.title ?? "", avatarURL: store.selectedBot?.value.avatarURL ?? "", size: conversationAvatarSize)
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(session.title).font(conversationTitleFont).lineLimit(2)
-                                    if activity.running.contains(session.id) {
-                                        Spacer(minLength: 0)
-                                        ProgressView().controlSize(.small).tint(accent)
-                                            .frame(width: 18, height: 20)
-                                            .accessibilityLabel("Working…".localized)
-                                            .accessibilityIdentifier("conversationRunning_" + session.id)
-                                    }
-                                }
-                                HStack(spacing: 6) {
-                                    ChatAgentIndicator(type: .session(session.value))
-                                    if session.value["session_mode"] == "schedule" || session.value["type"] == "schedule" {
-                                        Image(systemName: "clock").accessibilityLabel("Schedule".localized)
-                                    }
-                                    if let date = session.value["updated_at"].string.wireDate {
-                                        Spacer(minLength: 4)
-                                        Text(date, format: .dateTime.month(.abbreviated).day()).monospacedDigit()
-                                    }
-                                }.font(.caption).foregroundStyle(.secondary)
-
-                            }
-                        }.padding(.vertical, usesSidebar ? 4 : 8)
-                    }
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                    .alignmentGuide(.listRowSeparatorTrailing) { dimensions in dimensions.width }
-                    .accessibilityIdentifier("conversation_" + session.id)
-                    .contextMenu {
-                        #if os(visionOS)
-                        Button("Open in new window".localized, systemImage: "macwindow.badge.plus") {
-                            openChat(destination)
-                        }
-                        #endif
-                        Button("Rename".localized, systemImage: "pencil") { rename = session; newTitle = session.title }; Button("Delete".localized, systemImage: "trash", role: .destructive) { deletion = session } }
-                    .swipeActions(allowsFullSwipe: false) { Button("Delete".localized) { deletion = session }.tint(.red) }
+            if let error = store.error { ErrorBanner(message: error) { Task { await store.reload() } } }
+            if let scope, directory.scope == scope, let bot = store.selectedBot {
+                if let error = directory.mutationError { ErrorBanner(message: error) }
+                let listing = directory.listing
+                ForEach(listing.matches) { session in
+                    conversationRow(session, bot: bot, scope: scope)
                 }
-                if !cursor.isEmpty { Button("Load more conversations".localized) { Task { await load(more: true) } } }
-                if sessions.isEmpty && !loading && error == nil { Text("Start a new conversation.".localized).foregroundStyle(.secondary).padding(.vertical) }
-            } header: {
-                if !usesSidebar || macSection != nil { Text("Recent".localized) }
+                if listing.footer != .none {
+                    ChatDirectoryFooter(directory: directory, state: listing.footer, hasRows: !listing.matches.isEmpty) {
+                        newChat = true
+                    }
+                    .listRowSeparator(.hidden)
+                }
+            } else if store.loading || scope != nil {
+                ChatDirectoryFooter(directory: directory, state: .loading, hasRows: false) {}
+                    .listRowSeparator(.hidden)
+            } else if store.error == nil {
+                Text("No agents in this workspace.".localized).foregroundStyle(.secondary)
             }
         }
-            .modifier(ConversationListStyle(isSidebar: usesSidebar))
-            .scrollContentBackground(.hidden).background(Theme.canvas)
-            #if !os(visionOS)
-            .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
-            #endif
-            .navigationTitle(macSection == nil ? "Chats".localized : "Homem")
-            .navigationBarTitleDisplayMode(usesSidebar ? .inline : .large)
-            .searchable(text: $search, placement: usesSidebar ? .sidebar : .navigationBarDrawer(displayMode: .automatic), prompt: Text("Find a conversation".localized))
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { WorkspacePickerMenu() }.adaptiveAvatarPlacement()
-                ToolbarItem(placement: .topBarTrailing) { composeButton }
-                if !usesSidebar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }))
-                    }.adaptiveAvatarPlacement()
-                }
-            }
-            .refreshable { await store.reload(); await load() }
-            .overlay { if loading && sessions.isEmpty { ProgressView() } }
-            .sheet(isPresented: $newChat, onDismiss: { Task { await load() } }) {
-                NewConversationView(botID: store.selectedBot?.id ?? "") { route in
-                    store.selectedBotID = route.botID
-                    #if os(visionOS)
-                    openChat(route)
-                    #else
-                    macSection?.wrappedValue = .chats
-                    selection = route
-                    #endif
-                }
-            }
-            .alert("Rename conversation".localized, isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } })) {
-                TextField("Title".localized, text: $newTitle)
-                Button("Save".localized) { if let record = rename { Task { await update(record, method: "PATCH", body: ["title": .string(newTitle)]) } } }
-                Button("Cancel".localized, role: .cancel) { rename = nil }
-            }
-            .alert("Delete conversation?".localized, isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) {
-                record in
-                Button("Delete".localized, role: .destructive) { Task { await update(record, method: "DELETE") } }
-                Button("Cancel".localized, role: .cancel) { deletion = nil }
-            } message: { record in
-                Text(AppLocalization.format("“%@” will be permanently deleted.", record.title))
-            }
-    }
-    private var conversationAvatarSize: CGFloat {
-        #if os(visionOS)
-        44
-        #else
-        30
+        .modifier(ConversationListStyle(isSidebar: usesSidebar))
+        .scrollContentBackground(.hidden).background(Theme.canvas)
+        .dismissKeyboardOnScroll()
+        .safeAreaInset(edge: .top, spacing: 0) { directoryHeader }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
+        #if !os(visionOS)
+        .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
         #endif
+        .navigationTitle(macSection == nil ? "Chats".localized : "Homem")
+        .navigationBarTitleDisplayMode(usesSidebar ? .inline : .large)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                WorkspacePickerMenu(showsName: showsToolbarNames)
+            }.adaptiveAvatarPlacement()
+            if !usesSidebar {
+                ToolbarItem(placement: .topBarLeading) {
+                    AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }),
+                                    showsName: showsToolbarNames)
+                }.adaptiveAvatarPlacement()
+            }
+            ToolbarItem(placement: .topBarTrailing) { composeButton }
+        }
+        .refreshable {
+            let original = scope
+            await store.reload()
+            if original == scope { await directory.refresh(in: store) }
+        }
+        .sheet(isPresented: $newChat) {
+            NewConversationView(botID: store.selectedBot?.id ?? "") { route in
+                guard scope == directory.scope, scope != nil else { return }
+                store.selectedBotID = route.botID
+                #if os(visionOS)
+                openChat(route)
+                #else
+                macSection?.wrappedValue = .chats
+                selectionScope = scope
+                selection = route
+                #endif
+                if directory.scope == scope { Task { await directory.refresh(in: store) } }
+            }
+        }
+        .alert("Rename conversation".localized, isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } }), presenting: rename) { record in
+            TextField("Title".localized, text: $newTitle)
+            Button("Save".localized) { update(record, title: newTitle) }
+            Button("Cancel".localized, role: .cancel) { rename = nil }
+        }
+        .alert("Delete conversation?".localized, isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) { record in
+            Button("Delete".localized, role: .destructive) { update(record, title: nil) }
+            Button("Cancel".localized, role: .cancel) { deletion = nil }
+        } message: { record in
+            Text(AppLocalization.format("“%@” will be permanently deleted.", record.title))
+        }
     }
-    private var conversationTitleFont: Font {
-        #if os(visionOS)
-        .headline
-        #else
-        usesSidebar ? .subheadline.weight(.medium) : .body.weight(.semibold)
-        #endif
+
+    private var directoryHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !showsToolbarNames {
+                (Text(store.workspaceName).foregroundColor(.secondary) + Text(" · ").foregroundColor(.secondary)
+                    + Text(agentName).fontWeight(.semibold))
+                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true) // Each picker already speaks its current value.
+            }
+            if let scope, scope == directory.scope {
+                ChatTitleSearch(query: $directory.query)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, usesSidebar ? 16 : Theme.gutter)
+        .padding(.vertical, 8)
+        .background(Theme.canvas)
+    }
+
+    private func conversationRow(_ session: Record, bot: Record, scope: ChatDirectory.Scope) -> some View {
+        let destination = ChatDestination(botID: bot.id, sessionID: session.id, title: session.title, botName: bot.title)
+        let inset = usesSidebar ? 12 : Theme.gutter
+        return conversationLink(destination) {
+            ChatDirectoryRow(session: session, working: directory.activity.running.contains(session.id), sidebar: usesSidebar)
+        }
+        .listRowInsets(EdgeInsets(top: 0, leading: inset, bottom: 0, trailing: inset))
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
+        .accessibilityIdentifier("conversation_" + session.id)
+        .contextMenu {
+            if scope == self.scope {
+                #if os(visionOS)
+                Button("Open in new window".localized, systemImage: "macwindow.badge.plus") { openChat(destination) }
+                #endif
+                Button("Rename".localized, systemImage: "pencil") { rename = session; newTitle = session.title }
+                Button("Delete".localized, systemImage: "trash", role: .destructive) { deletion = session }
+            }
+        }
+        .swipeActions(allowsFullSwipe: false) {
+            Button("Delete".localized) { deletion = session }.tint(.red)
+        }
     }
     @ViewBuilder private func conversationLink<Label: View>(_ destination: ChatDestination, @ViewBuilder label: () -> Label) -> some View {
         #if os(visionOS)
@@ -301,37 +314,25 @@ struct ConversationsView: View {
     }
     #endif
     private var composeButton: some View {
-        Button { newChat = true } label: { Image(systemName: "square.and.pencil").frame(width: Theme.controlSize, height: Theme.controlSize) }
-            .buttonStyle(.plain).foregroundStyle(accent)
-            .accessibilityLabel("New conversation".localized).accessibilityIdentifier("newConversation").disabled(store.bots.isEmpty)
+        Button { newChat = true } label: {
+            Image(systemName: "square.and.pencil").font(.title3)
+                .frame(width: Theme.controlSize, height: Theme.controlSize)
+        }
+        .buttonStyle(.plain).foregroundStyle(accent)
+        .accessibilityLabel("New chat".localized).accessibilityIdentifier("newConversation").disabled(scope == nil)
     }
-    func load(more: Bool = false) async {
-        guard let bot = store.selectedBot, let api = store.api else { return }
-        let botID = bot.id
-        loading = true; defer { if store.selectedBot?.id == botID { loading = false } }
-        do {
-            var query = ["types": "chat,discuss,acp_agent,schedule", "limit": "50"]
-            if more { query["cursor"] = cursor }
-            let value = try await api.call("/bots/\(bot.id.pathComponent)/sessions", query: query)
-            guard store.selectedBot?.id == botID else { return }
-            let incoming = value.items.map(Record.init)
-            sessions = more ? sessions + incoming.filter { r in !sessions.contains { $0.id == r.id } } : incoming
-            cursor = value["next_cursor"].string; error = nil
-        } catch { if store.selectedBot?.id == botID && !Task.isCancelled { self.error = error.localizedDescription } }
-    }
-    func update(_ record: Record, method: String, body: JSONValue? = nil) async {
-        guard let botID = record.value["bot_id"].string.nonEmpty ?? store.selectedBot?.id else { return }
-        var updated = false
-        do { _ = try await store.api?.call("/bots/\(botID.pathComponent)/sessions/\(record.id.pathComponent)", method: method, body: body); updated = true; await load() }
-        catch { self.error = error.localizedDescription }
-        if updated && method == "DELETE", let botID = record.value["bot_id"].string.nonEmpty ?? store.selectedBot?.id {
-            let workspace = store.chatWorkspace(for: botID, windowID: workspaceSceneID)
-            if workspace.snapshot.conversation?.sessionID == record.id { workspace.snapshot.conversation = nil; selection = nil }
-            for index in workspace.snapshot.panes.indices where workspace.snapshot.panes[index].conversation?.sessionID == record.id {
-                workspace.snapshot.panes[index].conversation = nil
+
+    private func update(_ record: Record, title: String?) {
+        Task { [scope] in
+            guard scope == directory.scope,
+                  await directory.update(record, title: title, in: store, windowID: workspaceSceneID),
+                  selectionScope == scope, selection?.sessionID == record.id else { return }
+            if title == nil { selection = nil }
+            else if let route = currentConversation, route.sessionID == record.id {
+                // Use the live route; the original selection may still carry a consumed first message.
+                selection = route
             }
         }
-        rename = nil; deletion = nil
     }
 }
 
@@ -488,7 +489,6 @@ struct ChatContent: View {
     @Environment(\.openWindow) private var openWindow
     #endif
     @Environment(AppStore.self) private var store
-    @Environment(\.appAccent) private var accent
     @Environment(\.expandChatWorkspace) private var expandWorkspace
     @State var model: ChatModel
     let destination: ChatDestination
@@ -503,8 +503,9 @@ struct ChatContent: View {
     @FocusState private var composerFocused: Bool
     @State private var voice = VoiceRecorder()
     @State private var sentFirstMessage = false
-    @State private var nearBottom = true
-    @State private var chatGutter: CGFloat = 20
+    @State private var chatGutter = Theme.gutter
+    @State private var reading = TranscriptPosition()
+    @State private var compactTranscript = false
     private var presentedCanvas: some View {
         #if os(visionOS)
         transcript
@@ -540,112 +541,208 @@ struct ChatContent: View {
         }
     }
     private var transcript: some View {
-        ScrollViewReader { proxy in
-            VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
-                    HStack { AgentAvatar(name: destination.botName, avatarURL: store.bots.first { $0.id == destination.botID }?.value.avatarURL ?? "", size: 34); VStack(alignment: .leading, spacing: 3) { Text(destination.botName).font(.subheadline.weight(.semibold)); Text(model.connection.localized).font(.caption).foregroundStyle(.secondary) }; Spacer() }.padding(.bottom, 8)
-                    if model.hasMore { Button("Load earlier messages".localized) { Task { await model.loadHistory(older: true) } }.disabled(model.loading).frame(maxWidth: .infinity) }
-                    if model.history.isEmpty && !model.loading && !model.active { EmptyState(title: "What’s on your mind?", symbol: "sparkle", detail: "Ask a question, share a file, or start with an idea.").padding(.top, 30) }
-                    ForEach(model.visibleTurns, id: \.chatTurnID) { turn in
-                        TurnView(turn: turn, agentName: destination.botName, model: model)
-                            .contextMenu {
-                                Button("Copy".localized, systemImage: "doc.on.doc") { UIPasteboard.general.string = turn["role"] == "user" ? turn["text"].string : turn["messages"].array.map { $0["content"].string }.joined(separator: "\n") }
-                                if turn["role"] == "assistant" { Button("Read aloud".localized, systemImage: "speaker.wave.2") { voice.speak(turn["messages"].array.filter { $0["type"] == "text" }.map { $0["content"].string }.joined(separator: "\n")) } }
-                                if !model.active {
-                                    Button("Retry from here".localized, systemImage: "arrow.clockwise") { Task { await model.mutateTurn(turn, type: "retry_message") } }
-                                    if turn["role"] == "user" { Button("Edit message".localized, systemImage: "pencil") { editTurn = turn; editText = turn["text"].string } }
-                                    if turn["runtime_forkable"].bool { Button("Fork conversation".localized, systemImage: "arrow.triangle.branch") { Task { await fork(turn) } } }
-                                }
-                            }
-                    }
-                    if model.active { HStack(spacing: 8) { Image(systemName: "sparkle").foregroundStyle(accent).symbolEffect(.pulse, options: .repeating); Text(model.runtime.run["status"] == "waiting_decision" ? "Waiting for your response".localized : "Working…".localized).font(.caption).foregroundStyle(.secondary) } }
-                    if let error = model.error { ErrorBanner(message: error) { Task { await model.loadHistory() } } }
-                    Color.clear.frame(height: 1).id("bottom")
-                            .onAppear { nearBottom = true }
-                            .onDisappear { nearBottom = false }
-                }.padding(.vertical, 22).padding(.horizontal, chatGutter)
-                    .frame(maxWidth: 840).frame(maxWidth: .infinity)
+        VStack(spacing: 0) {
+            ChatActivityHeader(model: model, agentName: destination.botName)
+                .padding(.horizontal, chatGutter).frame(maxWidth: 840)
+            TranscriptReader(model: model, spacing: 20, gutter: chatGutter, maxWidth: 840,
+                             position: $reading, compact: compactTranscript) { turn in
+                TurnView(turn: turn, agentName: destination.botName, model: model)
+                    .contextMenu { turnActions(turn) }
             }
-            .defaultScrollAnchor(.bottom)
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                let width = geometry.size.width
-                return width < 375 ? 16 : width < 500 ? 20 : 22
-            } action: { chatGutter = $0 }
-            .dismissKeyboardOnScroll()
-            .onChange(of: model.latestTurnID) { old, _ in
-                guard old == nil || nearBottom || model.visibleTurns.last?["role"] == "user" else { return }
-                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: composerFocused) { _, focused in if focused { proxy.scrollTo("bottom", anchor: .bottom) } }
             composer
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            let width = geometry.size.width
+            return width < 375 ? 16 : width < 500 ? Theme.gutter : 22
+        } action: { chatGutter = $0 }
+        .onGeometryChange(for: Bool.self) {
+            $0.size.height < 460 || ($0.size.width < 380 && $0.size.height < 600)
+        } action: { compactTranscript = $0 }
+    }
+
+    @ViewBuilder private func turnActions(_ turn: JSONValue) -> some View {
+        Button("Copy".localized, systemImage: "doc.on.doc") {
+            UIPasteboard.general.string = turn["role"] == "user"
+                ? turn["text"].string : turn["messages"].array.map { $0["content"].string }.joined(separator: "\n")
+        }
+        if turn["role"] == "assistant" {
+            Button("Read aloud".localized, systemImage: "speaker.wave.2") {
+                voice.speak(turn["messages"].array.filter { $0["type"] == "text" }.map { $0["content"].string }.joined(separator: "\n"))
+            }
+        }
+        if !model.active {
+            Button("Retry from here".localized, systemImage: "arrow.clockwise") {
+                Task { await model.mutateTurn(turn, type: "retry_message") }
+            }
+            if turn["role"] == "user" {
+                Button("Edit message".localized, systemImage: "pencil") { editTurn = turn; editText = turn["text"].string }
+            }
+            if turn["runtime_forkable"].bool {
+                Button("Fork conversation".localized, systemImage: "arrow.triangle.branch") { Task { await fork(turn) } }
             }
         }
     }
-    private var hasComposerInput: Bool { !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
-    private var composer: some View {
-        VStack(spacing: 10) {
-            if !model.queue.items.isEmpty || model.queue.error != nil { ChatQueueView(queue: model.queue) }
-            if voice.recording {
-                HStack { Label("Recording · up to 5 minutes".localized, systemImage: "record.circle").font(.caption).foregroundStyle(.red); Spacer(); Button("Cancel".localized) { voice.cancel() }; Button("Attach".localized) { if let url = voice.finish() { do { try attach(url); try? FileManager.default.removeItem(at: url) } catch { model.error = error.localizedDescription } } } }.font(.caption)
-            }
-            if let error = voice.error { Text(error).font(.caption).foregroundStyle(.red) }
-            if !attachments.isEmpty {
-                ScrollView(.horizontal) { HStack { ForEach(Array(attachments.enumerated()), id: \.offset) { i, item in Button { attachments.remove(at: i) } label: { Label(item["name"].string, systemImage: "xmark.circle.fill").font(.caption).padding(8).background(.quaternary, in: Capsule()) } } } }
-            }
-            HStack(alignment: .bottom, spacing: 12) {
-                Menu {
-                    Button("Attach a file".localized, systemImage: "paperclip") { filePicker = true }
-                    Button("Record voice message".localized, systemImage: "mic") { Task { await voice.start() } }.disabled(voice.recording)
-                } label: { Image(systemName: "plus").font(.title3).frame(width: Theme.controlSize, height: Theme.controlSize) }
-                    .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Add attachment".localized)
-                TextField(AppLocalization.format("Message %@…", destination.botName), text: $model.draft, axis: .vertical).lineLimit(1...7).padding(.vertical, 10).focused($composerFocused).accessibilityIdentifier("messageComposer")
-                if model.active {
-                    Menu {
-                        Button("Stop response".localized, role: .destructive) { Task { await model.control("abort") } }
-                        if hasComposerInput, model.queue.steerSupported {
-                            Button("Steer current response".localized) { Task { _ = await model.enqueue(kind: .steer, attachments: attachments) } }
-                                .disabled(model.queue.submitting)
-                        }
-                    } label: { Image(systemName: "stop.circle").font(.title2).frame(width: Theme.controlSize, height: Theme.controlSize) }.accessibilityLabel("Response controls".localized)
-                }
-                if !model.active || hasComposerInput {
-                    Button {
-                        let sentAttachments = attachments
-                        Task {
-                            if await model.send(attachments: sentAttachments) {
-                                if attachments == sentAttachments { attachments = [] }
-                                if model.draft.isEmpty { composerFocused = false }
-                            }
-                        }
-                    } label: {
-                        Group {
-                            if model.queue.submitting { ProgressView().tint(.white) }
-                            else { Image(systemName: model.active ? "text.badge.plus" : "arrow.up").font(.body.weight(.semibold)) }
-                        }.foregroundStyle(.white).frame(width: Theme.controlSize, height: Theme.controlSize).background(accent, in: Circle())
-                    }.disabled(!hasComposerInput || model.queue.submitting)
-                        .buttonStyle(.plain)
-                        .accessibilityLabel((model.active ? "Queue message" : "Send message").localized).accessibilityIdentifier("sendMessage").spatialHoverEffect()
-                }
-            }.padding(.horizontal, 10).padding(.vertical, 5).background(Theme.surface, in: RoundedRectangle(cornerRadius: 24)).overlay(RoundedRectangle(cornerRadius: 24).stroke(Theme.separator, lineWidth: 0.5))
-            HStack {
-                Menu {
-                    Picker("Model".localized, selection: $model.modelID) { Text("Agent default".localized).tag(""); ForEach(model.models) { Text($0.title).tag($0.id) } }
-                    Picker("Reasoning".localized, selection: $model.effort) { ForEach(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"], id: \.self) { Text($0.isEmpty ? "Default reasoning".localized : $0.capitalized.localized).tag($0) } }
-                } label: { Label(model.models.first { $0.id == model.modelID }?.title ?? "Agent default".localized, systemImage: "sparkle").font(.caption).padding(.vertical, 6) }
-                    .buttonStyle(.plain).spatialHoverEffect()
-                Spacer()
-                if !model.effort.isEmpty { Text(model.effort.capitalized.localized).font(.caption).foregroundStyle(.secondary) }
-                if composerFocused {
-                    Button { composerFocused = false } label: { Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 32) }
-                        .accessibilityLabel("Hide keyboard".localized).accessibilityIdentifier("hideChatKeyboard")
-                }
-            }.padding(.horizontal, 6)
-        }.padding(.horizontal, 16).padding(.vertical, 10).frame(maxWidth: 840).frame(maxWidth: .infinity)
-            // A solid semantic surface avoids material changing color above the
-            // keyboard and joins the home-indicator area without a second band.
-            .background(Theme.canvas)
+
+    private var hasComposerInput: Bool {
+        !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
+
+    private var composer: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                if !model.queue.items.isEmpty || model.queue.error != nil {
+                    ChatQueueView(queue: model.queue)
+                        .frame(maxHeight: compactTranscript && model.queue.error == nil ? 84 : nil)
+                }
+                if voice.recording { recordingControls }
+                if let error = voice.error { Text(error).font(.footnote).foregroundStyle(.red) }
+                if !attachments.isEmpty { attachmentStrip }
+                composerField
+            }
+            HStack(spacing: 6) {
+                modelMenu
+                Spacer(minLength: 0)
+                if compactTranscript && reading.showsJump {
+                    TranscriptJumpButton(position: $reading, compact: true)
+                }
+                if composerFocused {
+                    Button { composerFocused = false } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .frame(width: Theme.controlSize, height: Theme.controlSize).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).spatialHoverEffect()
+                    .accessibilityLabel("Hide keyboard".localized).accessibilityIdentifier("hideChatKeyboard")
+                }
+            }
+            .frame(minHeight: Theme.controlSize)
+        }
+        .padding(.horizontal, 16).padding(.top, 8)
+        .frame(maxWidth: 840).frame(maxWidth: .infinity)
+        .background(Theme.canvas)
+    }
+
+    private var composerField: some View {
+        HStack(alignment: .bottom, spacing: 4) {
+            Menu {
+                Button("Attach a file".localized, systemImage: "paperclip") { filePicker = true }
+                Button("Record voice message".localized, systemImage: "mic") { Task { await voice.start() } }
+                    .disabled(voice.recording)
+            } label: {
+                Image(systemName: "plus").font(.title3).frame(width: Theme.controlSize, height: Theme.controlSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Add attachment".localized)
+            TextField(AppLocalization.format("Message %@…", destination.botName), text: $model.draft, axis: .vertical)
+                .font(.body).lineLimit(1...7).padding(.vertical, 8).frame(minHeight: Theme.controlSize)
+                .focused($composerFocused).accessibilityIdentifier("messageComposer")
+            if model.active {
+                Menu {
+                    Button("Stop response".localized, role: .destructive) { Task { await model.control("abort") } }
+                    if hasComposerInput, model.queue.steerSupported {
+                        Button("Steer current response".localized) {
+                            Task { _ = await model.enqueue(kind: .steer, attachments: attachments) }
+                        }.disabled(model.queue.submitting)
+                    }
+                } label: {
+                    Image(systemName: "stop.circle").font(.title2).frame(width: Theme.controlSize, height: Theme.controlSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Response controls".localized)
+            }
+            if !model.active || hasComposerInput { sendButton }
+        }
+        .padding(3)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24))
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.separator, lineWidth: 0.5))
+    }
+
+    private var sendButton: some View {
+        // An unconfirmed queue request is retried on its original route, even after the run ends.
+        let queue = model.active || model.queue.retryKind(for: model.draft) != nil
+        return Button {
+            let sentAttachments = attachments
+            Task {
+                if await model.send(attachments: sentAttachments) {
+                    if attachments == sentAttachments { attachments = [] }
+                    if model.draft.isEmpty { composerFocused = false }
+                }
+            }
+        } label: {
+            ChatSendIcon(queue: queue, submitting: model.queue.submitting)
+        }
+        .buttonStyle(.plain).spatialHoverEffect()
+        .disabled(!hasComposerInput || model.queue.submitting)
+        .accessibilityLabel((queue ? "Queue message" : "Send message").localized)
+        .accessibilityIdentifier("sendMessage")
+    }
+
+    private var modelMenu: some View {
+        let title = model.models.first { $0.id == model.modelID }?.title ?? "Agent default".localized
+        return Menu {
+            Picker("Model".localized, selection: $model.modelID) {
+                Text("Agent default".localized).tag("")
+                ForEach(model.models) { Text(verbatim: $0.title).tag($0.id) }
+            }
+            Picker("Reasoning".localized, selection: $model.effort) {
+                ForEach(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"], id: \.self) {
+                    Text($0.isEmpty ? "Default reasoning".localized : $0.capitalized.localized).tag($0)
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkle").accessibilityHidden(true)
+                if let effort = model.effort.nonEmpty {
+                    let modelName = Text(verbatim: title)
+                    let level = Text(effort.capitalized.localized).foregroundStyle(Color.replySecondary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { modelName; level }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 0) { modelName.lineLimit(1); level }
+                    }
+                } else { Text(verbatim: title).lineLimit(2) }
+            }
+            .font(.footnote).padding(.horizontal, 6)
+            .frame(minWidth: Theme.controlSize, minHeight: Theme.controlSize).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).spatialHoverEffect()
+    }
+
+    private var recordingControls: some View {
+        let duration = Label("Recording · up to 5 minutes".localized, systemImage: "record.circle").foregroundStyle(.red)
+        let actions = HStack {
+            Button { voice.cancel() } label: {
+                Text("Cancel".localized).frame(minWidth: Theme.controlSize, minHeight: Theme.controlSize)
+            }
+            Button {
+                guard let url = voice.finish() else { return }
+                defer { try? FileManager.default.removeItem(at: url) }
+                do { try attach(url) } catch { model.error = error.localizedDescription }
+            } label: {
+                Text("Attach".localized).frame(minWidth: Theme.controlSize, minHeight: Theme.controlSize)
+            }
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack { duration; Spacer(minLength: 0); actions }
+            VStack(alignment: .leading, spacing: 0) { duration; actions }
+        }.font(.footnote)
+    }
+
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal) {
+            HStack {
+                ForEach(Array(attachments.enumerated()), id: \.offset) { index, item in
+                    Button { attachments.remove(at: index) } label: {
+                        Label(item["name"].string, systemImage: "xmark.circle.fill")
+                            .font(.footnote).padding(8).background(.quaternary, in: Capsule())
+                            .frame(minHeight: Theme.controlSize).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).spatialHoverEffect()
+                    .accessibilityLabel(AppLocalization.format("Remove %@", item["name"].string))
+                }
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
     func attach(_ url: URL) throws {
         attachments.append(try ChatAttachment.read(url, existingCount: attachments.count))
     }
@@ -663,22 +760,73 @@ struct ChatContent: View {
     }
 }
 
+private struct ChatSendIcon: View {
+    @Environment(\.self) private var environment
+    @Environment(\.appAccent) private var accent
+    let queue: Bool
+    let submitting: Bool
+
+    var body: some View {
+        // Keep the chosen accent and contrast the glyph against brighter colors like amber.
+        let color = accent.resolve(in: environment)
+        let luminance = 0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        let foreground: Color = luminance > 0.179 ? .black : .white
+        Group {
+            if submitting { ProgressView().tint(foreground) }
+            else { Image(systemName: queue ? "text.badge.plus" : "arrow.up").font(.body.weight(.semibold)) }
+        }
+        .foregroundStyle(foreground)
+        .frame(width: Theme.controlSize, height: Theme.controlSize)
+        .background(accent, in: Circle())
+    }
+}
+
+private struct ChatActivityHeader: View {
+    @Environment(\.appAccent) private var accent
+    let model: ChatModel
+    let agentName: String
+
+    var body: some View {
+        let name = Text(verbatim: agentName).foregroundStyle(Color.replySecondary)
+            .accessibilityValue(model.connection == "Connected" && !model.runtime.active ? model.connection.localized : "")
+        let status = HStack(spacing: 6) {
+            if let activity = model.activityLabel {
+                Circle().fill(accent).frame(width: 5, height: 5).accessibilityHidden(true)
+                Text(verbatim: activity).fontWeight(.medium)
+            } else if model.connection != "Connected" {
+                Image(systemName: "network").accessibilityHidden(true)
+                Text(model.connection.localized)
+            }
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { name; status }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 2) { name.lineLimit(2); status }
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 5)
+    }
+}
+
 struct TurnView: View {
     @Environment(\.appAccent) private var accent
+    @Environment(\.colorScheme) private var scheme
     @Environment(AppStore.self) private var store
     let turn: JSONValue
     let agentName: String
     let model: ChatModel
 
+    private var user: Bool { turn["role"] == "user" }
     private var userAvatar: some View {
         AgentAvatar(name: store.accountName, avatarURL: store.accountAvatarURL, size: 30)
-            .accessibilityHidden(false).accessibilityLabel("You".localized)
+            .accessibilityElement(children: .ignore).accessibilityLabel("You".localized)
     }
 
     private func userText(_ text: String) -> some View {
         MarkdownContent(text: text)
             .padding(.horizontal, 15).padding(.vertical, 12)
-            .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+            .background(accent.opacity(scheme == .dark ? 0.16 : 0.08), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private func userMessage(_ text: String) -> some View {
@@ -698,27 +846,24 @@ struct TurnView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if turn["role"] == "user" {
+        VStack(alignment: user ? .trailing : .leading, spacing: 8) {
+            if user {
                 userMessage(turn["text"].string)
             } else if turn["role"] == "system" {
-                HStack(spacing: 8) {
-                    Label("Workspace".localized, systemImage: "square.stack.3d.up")
-                        .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                }
+                Label("Workspace".localized, systemImage: "square.stack.3d.up")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.replySecondary)
             } else {
                 HStack(spacing: 8) {
                     AgentAvatar(name: agentName, avatarURL: store.bots.first { $0.id == model.botID }?.value.avatarURL ?? "", size: 30)
-                        .accessibilityHidden(true)
-                    Text(agentName).font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 0)
+                    Text(verbatim: agentName).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 }
             }
-            ForEach(Array(turn["attachments"].array.enumerated()), id: \.offset) { _, item in AttachmentView(item: item, model: model) }
+            ForEach(Array(turn["attachments"].array.enumerated()), id: \.offset) { _, item in
+                AttachmentView(item: item, model: model)
+            }
             MessageSequence(messages: turn["messages"].array, model: model,
                             assistant: turn["role"] == "assistant", isFinal: model.isComplete(turn))
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
     }
 }
 
@@ -737,6 +882,11 @@ struct MessageBlockView: View {
         case "attachments": ForEach(Array(message["attachments"].array.enumerated()), id: \.offset) { _, item in AttachmentView(item: item, model: model) }
         case "error": ErrorBanner(message: message["content"].string)
         default: if !message["content"].string.isEmpty { Text(message["content"].string).font(.callout).foregroundStyle(.secondary) }
+        }
+        // ToolActivityView already presents decisions outside its disclosure.
+        if message["type"] != "tool" {
+            if message["approval"]["status"] == "pending" { ApprovalView(approval: message["approval"], model: model) }
+            if message["user_input"]["status"] == "pending" { UserInputView(input: message["user_input"], model: model) }
         }
     }
 }
@@ -773,10 +923,25 @@ struct ApprovalView: View {
             Label("Permission requested".localized, systemImage: "hand.raised").font(.subheadline.weight(.semibold))
             if approval["can_approve"].bool {
                 if approval["options"].array.isEmpty {
-                    HStack { Button("Allow once".localized) { respond("approve") }.buttonStyle(.borderedProminent); Button("Decline".localized, role: .destructive) { respond("reject") }.buttonStyle(.bordered) }
-                } else { ForEach(approval["options"].array, id: \.self) { option in Button(option["name"].string.nonEmpty ?? option["id"].string) { respond(option["kind"].string.hasPrefix("reject") ? "reject" : "approve", option: option["id"].string) }.buttonStyle(.bordered) } }
-            } else { Text("A workspace manager must approve this action.").font(.caption).foregroundStyle(.secondary) }
-        }
+                    ViewThatFits(in: .horizontal) {
+                        HStack { decisions }
+                        VStack(alignment: .leading) { decisions }
+                    }
+                } else {
+                    ForEach(approval["options"].array, id: \.self) { option in
+                        Button(option["name"].string.nonEmpty ?? option["id"].string) {
+                            respond(option["kind"].string.hasPrefix("reject") ? "reject" : "approve", option: option["id"].string)
+                        }.buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                Text("A workspace manager must approve this action.".localized).font(.footnote).foregroundStyle(Color.replySecondary)
+            }
+        }.controlSize(.large)
+    }
+    @ViewBuilder private var decisions: some View {
+        Button("Allow once".localized) { respond("approve") }.buttonStyle(.borderedProminent)
+        Button("Decline".localized, role: .destructive) { respond("reject") }.buttonStyle(.bordered)
     }
     func respond(_ decision: String, option: String = "") { Task { await model.control("tool_approval_response", extra: ["decision_id": approval["approval_id"], "decision": .string(decision), "option_id": .string(option)]) } }
 }
@@ -855,7 +1020,7 @@ struct UserInputView: View {
                     if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
                 }.fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-            }.padding(12).frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            }.padding(12).frame(maxWidth: .infinity, minHeight: max(48, Theme.controlSize), alignment: .leading)
                 .background(selected ? accent.opacity(0.08) : Theme.surface, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? accent.opacity(0.45) : .clear, lineWidth: 1))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
@@ -871,8 +1036,8 @@ struct AttachmentView: View {
     @State private var error: String?
     var body: some View {
         VStack(alignment: .leading) {
-            if let downloaded { ShareLink(item: downloaded) { Label(item["name"].string.nonEmpty ?? "Attachment", systemImage: "square.and.arrow.up") } }
-            else { Button { Task { await download() } } label: { Label(item["name"].string.nonEmpty ?? "Attachment", systemImage: "paperclip") } }
+            if let downloaded { ShareLink(item: downloaded) { Label(item["name"].string.nonEmpty ?? "Attachment".localized, systemImage: "square.and.arrow.up") } }
+            else { Button { Task { await download() } } label: { Label(item["name"].string.nonEmpty ?? "Attachment".localized, systemImage: "paperclip") } }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }.font(.subheadline)
     }

@@ -12,6 +12,115 @@ import XCTest
     private func turn(_ id: Int, text: String = "Original") -> JSONValue {
         ["id": .number(Double(id)), "turn_id": .string("turn-\(id)"), "role": "user", "turn_position": .number(Double(id)), "text": .string(text)]
     }
+    func testRecentAndEarlierRetriesReplayOnlyTheFailedHistoryGET() async throws {
+        let chat = model()
+        chat.draft = "Compare Friday too"
+        chat.error = "Attachment failed"
+        chat.queue.items = [ChatQueuedMessage(value: ["item_id": "queued"], kind: .followUp)]
+        let recent = (3...52).map { turn($0) }
+        let earlier = [turn(1), turn(2), turn(3, text: "Stale overlap")]
+        let recentData = try JSONValue.object(["items": .array(recent)]).encoded
+        let earlierData = try JSONValue.object(["items": .array(earlier)]).encoded
+        var requests: [URLRequest] = []
+        StubURLProtocol.handler = { request in
+            requests.append(request)
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/bots/bot/messages")
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertEqual(query.first { $0.name == "session_id" }?.value, "session")
+            XCTAssertEqual(query.first { $0.name == "limit" }?.value, "50")
+            let older = [3, 4].contains(requests.count)
+            XCTAssertEqual(query.first { $0.name == "before_message_id" }?.value, older ? "3" : nil)
+            switch requests.count {
+            case 2: return (200, recentData)
+            case 4: return (200, earlierData)
+            default: return (503, Data("{}".utf8))
+            }
+        }
+
+        await chat.loadHistory()
+        XCTAssertFalse(chat.historyLoaded)
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertNil(chat.earlierFailure)
+        XCTAssertEqual(chat.draft, "Compare Friday too")
+        await chat.retryHistory(older: false)
+        XCTAssertTrue(chat.historyLoaded)
+        XCTAssertNil(chat.historyFailure)
+        XCTAssertEqual(chat.history, recent)
+        XCTAssertTrue(chat.hasMore)
+
+        await chat.loadHistory(older: true)
+        XCTAssertNotNil(chat.earlierFailure)
+        XCTAssertNil(chat.historyFailure)
+        XCTAssertEqual(chat.history, recent)
+        XCTAssertTrue(chat.hasMore)
+        XCTAssertEqual(chat.draft, "Compare Friday too")
+        await chat.retryHistory(older: true)
+        XCTAssertNil(chat.earlierFailure)
+        XCTAssertFalse(chat.hasMore)
+        let all = [turn(1), turn(2)] + recent
+        XCTAssertEqual(chat.history, all)
+
+        await chat.retryHistory(older: true) // stale buttons cannot start another read
+        await chat.retryHistory(older: false)
+        await chat.loadHistory() // later background refresh fails
+        XCTAssertTrue(chat.historyLoaded)
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertEqual(chat.history, all)
+        XCTAssertEqual(chat.error, "Attachment failed")
+        XCTAssertEqual(chat.draft, "Compare Friday too")
+        XCTAssertTrue(chat.pending.isEmpty)
+        XCTAssertEqual(chat.queue.items.map(\.itemID), ["queued"])
+        XCTAssertEqual(chat.localSendRevision, 0)
+        XCTAssertFalse(chat.loading)
+        XCTAssertEqual(requests.count, 5)
+        guard requests.count == 5 else { return }
+        XCTAssertEqual(requests[0].url, requests[1].url)
+        XCTAssertEqual(requests[2].url, requests[3].url)
+    }
+    func testActionableStatusNeedsLivePermissionAndARealDecision() {
+        let chat = model()
+        chat.connection = "Connected"
+        chat.pending = [["turn_id": "outbox"]]
+        XCTAssertNil(chat.activityLabel)
+        chat.runtime.run = ["status": "running"]
+        XCTAssertEqual(chat.activityLabel, "Working…".localized)
+        chat.runtime.run = ["status": "waiting_decision", "messages": [["approval": ["status": "pending", "approval_id": "a", "can_approve": false]]]]
+        XCTAssertEqual(chat.activityLabel, "Waiting for a response".localized)
+        chat.runtime.run["messages"] = [["approval": ["status": "pending", "approval_id": "a", "can_approve": true]]]
+        XCTAssertEqual(chat.activityLabel, "Waiting for your response".localized)
+        chat.runtime.run["messages"] = [["user_input": ["status": "pending", "user_input_id": "q", "can_respond": true, "questions": []]]]
+        XCTAssertEqual(chat.activityLabel, "Waiting for a response".localized)
+        chat.runtime.run["messages"] = [["user_input": ["status": "pending", "user_input_id": "q", "can_respond": true, "questions": [["id": "choice"]]]]]
+        XCTAssertEqual(chat.activityLabel, "Waiting for your response".localized)
+        chat.connection = "Reconnecting"
+        XCTAssertNil(chat.activityLabel)
+        chat.connection = "Connected"
+        chat.runtime.needsSnapshot = true
+        XCTAssertNil(chat.activityLabel)
+    }
+    func testOnlySuccessfulEmptyListCountsAsLoaded() async {
+        let chat = model()
+        StubURLProtocol.handler = { _ in (200, Data("{}".utf8)) }
+        await chat.loadHistory()
+        XCTAssertFalse(chat.historyLoaded)
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertNil(chat.error)
+        StubURLProtocol.handler = { _ in XCTFail("No cursor or explicit retry yet"); return (500, Data()) }
+        await chat.loadHistory(older: true)
+        await chat.retryHistory(older: true)
+        let snapshot: JSONValue = ["type": "runtime_snapshot", "snapshot": ["epoch": "e", "seq": 1]]
+        await chat.handle(snapshot)
+        await chat.handle(snapshot)
+        chat.queue.stop()
+        XCTAssertEqual(chat.runtime.snapshotRevision, 2)
+        XCTAssertNotNil(chat.historyFailure)
+        StubURLProtocol.handler = { _ in (200, Data(#"{"items":[]}"#.utf8)) }
+        await chat.retryHistory(older: false)
+        XCTAssertTrue(chat.historyLoaded)
+        XCTAssertTrue(chat.visibleTurns.isEmpty)
+        XCTAssertNil(chat.historyFailure)
+    }
     func testLoadingOlderMessagesDoesNotChangeLatestTurnOrDuplicateBoundary() async throws {
         let chat = model()
         chat.history = [turn(3), turn(4)]
@@ -19,12 +128,25 @@ import XCTest
         StubURLProtocol.handler = { request in
             let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
             XCTAssertEqual(query.first { $0.name == "before_message_id" }?.value, "3")
-            return (200, try JSONValue.array([self.turn(3), self.turn(2), self.turn(1)]).encoded)
+            return (200, try JSONValue.array([self.turn(3), self.turn(2), self.turn(1), self.turn(1)]).encoded)
         }
         await chat.loadHistory(older: true)
         XCTAssertEqual(chat.history.map { $0["turn_id"].string }, ["turn-1", "turn-2", "turn-3", "turn-4"])
         XCTAssertEqual(chat.latestTurnID, latest)
         XCTAssertFalse(chat.hasMore)
+    }
+    func testRecentPageDeduplicatesRowsButKeepsBothRolesForATurn() async throws {
+        let chat = model()
+        let user = turn(1)
+        var duplicate = user
+        duplicate["id"] = "other-message-id"
+        var assistant = user
+        assistant["role"] = "assistant"
+        let data = try JSONValue.array([user, duplicate, assistant, assistant]).encoded
+        StubURLProtocol.handler = { _ in (200, data) }
+        await chat.loadHistory()
+        await chat.loadHistory()
+        XCTAssertEqual(chat.visibleTurns.map(\.chatTurnID), ["turn-1|user", "turn-1|assistant"])
     }
     func testReconnectPreservesEarlierPagesAndReplacesEditedTail() async throws {
         let chat = model()
@@ -37,6 +159,16 @@ import XCTest
         XCTAssertEqual(chat.history[10]["text"], "Updated")
         XCTAssertEqual(chat.history.last?["turn_id"], "turn-61")
         XCTAssertTrue(chat.hasMore)
+    }
+    func testReconnectReplacesChangedFirstTurnBeforeOverlap() async throws {
+        let chat = model()
+        chat.history = (1...6).map { turn($0) }
+        var replacement = turn(3)
+        replacement["turn_id"] = "replacement"
+        let data = try JSONValue.array([replacement, turn(4), turn(5)]).encoded
+        StubURLProtocol.handler = { _ in (200, data) }
+        await chat.loadHistory()
+        XCTAssertEqual(chat.history, [turn(1), turn(2), replacement, turn(4), turn(5)])
     }
     func testRefreshRemovesTurnsTruncatedByRetry() async throws {
         let chat = model()
@@ -55,18 +187,169 @@ import XCTest
         XCTAssertFalse(chat.loading)
         XCTAssertFalse(chat.hasMore)
     }
-    func testFailureRetainsHistoryAndAllowsRetry() async throws {
+    func testEarlierFailureSurvivesRecentRetryOnlyWhileItsBoundaryMatches() async throws {
         let chat = model()
-        chat.history = [turn(1)]
-        StubURLProtocol.handler = { _ in (503, Data("{}".utf8)) }
+        var first = turn(3)
+        first["id"] = .null
+        chat.history = [first, turn(4)]
+        chat.hasMore = true
+        StubURLProtocol.handler = { request in
+            XCTAssertTrue(request.url!.query!.contains("before_message_id=turn-3"))
+            return (503, Data("{}".utf8))
+        }
         await chat.loadHistory(older: true)
-        XCTAssertEqual(chat.history, [turn(1)])
-        XCTAssertNotNil(chat.error)
-        XCTAssertFalse(chat.loading)
-        StubURLProtocol.handler = { _ in (200, try JSONValue.array([self.turn(1), self.turn(2)]).encoded) }
-        await chat.loadHistory()
+        XCTAssertEqual(chat.history, [first, turn(4)])
+        XCTAssertNotNil(chat.earlierFailure)
         XCTAssertNil(chat.error)
-        XCTAssertEqual(chat.history.count, 2)
+        XCTAssertFalse(chat.loading)
+        StubURLProtocol.handler = { _ in (503, Data("{}".utf8)) }
+        await chat.loadHistory()
+        XCTAssertNotNil(chat.historyFailure)
+        XCTAssertNotNil(chat.earlierFailure)
+        let tail = try JSONValue.array([turn(4), turn(5)]).encoded
+        StubURLProtocol.handler = { _ in (200, tail) }
+        await chat.retryHistory(older: false)
+        XCTAssertNil(chat.historyFailure)
+        XCTAssertNotNil(chat.earlierFailure)
+        XCTAssertEqual(chat.history.first, first)
+        let changedCursor = try JSONValue.array([turn(3), turn(4), turn(5)]).encoded
+        StubURLProtocol.handler = { _ in (200, changedCursor) }
+        await chat.loadHistory()
+        XCTAssertNil(chat.earlierFailure)
+        StubURLProtocol.handler = { _ in XCTFail("Must not replay a stale boundary"); return (500, Data()) }
+        await chat.retryHistory(older: true)
+    }
+    private func withPausedRead(_ chat: ChatModel, older: Bool = false, perform: (Task<Void, Never>) -> Void) async throws {
+        let started = expectation(description: "History GET started")
+        let release = DispatchSemaphore(value: 0)
+        let stale = try JSONValue.array([turn(1)]).encoded
+        StubURLProtocol.handler = { _ in
+            started.fulfill()
+            guard release.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
+            return (200, stale)
+        }
+        let read = Task { await chat.loadHistory(older: older) }
+        await fulfillment(of: [started], timeout: 5)
+        XCTAssertTrue(chat.loading)
+        XCTAssertEqual(chat.loadingEarlier, older)
+        XCTAssertEqual(chat.loadingRecent, !older)
+        perform(read)
+        release.signal()
+        await read.value
+        XCTAssertFalse(chat.loading)
+        XCTAssertFalse(chat.historyLoaded)
+        XCTAssertNil(chat.historyFailure)
+        XCTAssertNil(chat.earlierFailure)
+    }
+    func testLateReadsAfterBoundaryChangeCancellationOrStopCannotPublish() async throws {
+        let chat = model()
+        chat.history = [turn(3)]
+        try await withPausedRead(chat, older: true) { _ in chat.history = [turn(4)] }
+        XCTAssertEqual(chat.history, [turn(4)])
+        try await withPausedRead(chat) { read in read.cancel() }
+        XCTAssertEqual(chat.history, [turn(4)])
+        try await withPausedRead(chat) { _ in chat.stop(); XCTAssertFalse(chat.loading) }
+        XCTAssertEqual(chat.history, [turn(4)])
+        StubURLProtocol.handler = { _ in XCTFail("A stopped model cannot load again"); return (500, Data()) }
+        await chat.loadHistory()
+        await chat.loadHistory(older: true)
+    }
+    func testOfflinePendingMessageQueueAndDeltasDoNotConfirmLocalSend() async {
+        let chat = model()
+        chat.draft = "   "
+        let ignored = await chat.send()
+        XCTAssertFalse(ignored)
+        XCTAssertEqual(chat.localSendRevision, 0)
+        chat.draft = "Compare these options"
+        let sent = await chat.send()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(chat.localSendRevision, 0)
+        XCTAssertEqual(chat.pending.count, 1)
+
+        StubURLProtocol.handler = { request in
+            if request.httpMethod == "POST" { return (200, Data(#"{"item_id":"next","status":"accepted"}"#.utf8)) }
+            if request.url!.path.hasSuffix("/queue") { return (200, Data(#"{"follow_up":[{"item_id":"next","status":"accepted"}]}"#.utf8)) }
+            return (200, Data("[]".utf8))
+        }
+        chat.draft = "Compare Friday too"
+        let queued = await chat.send()
+        XCTAssertTrue(queued)
+        XCTAssertEqual(chat.queue.items.map(\.itemID), ["next"])
+        await chat.loadHistory()
+        chat.runtime.run = ["status": "running", "turn_id": "reply", "user_turns": [], "steer_turns": []]
+        await chat.handle(["type": "runtime_delta", "seq": 1, "delta": ["message_appends": [["id": 1, "content": "Madrid"]]]])
+        XCTAssertEqual(chat.runtime.messages.first?["content"], "Madrid")
+        XCTAssertEqual(chat.runtime.snapshotRevision, 0)
+        XCTAssertEqual(chat.localSendRevision, 0)
+    }
+    func testLocalSendRequiresMatchingAcceptanceAndIgnoresReplays() async throws {
+        let chat = model()
+        chat.draft = "Compare these options"
+        _ = await chat.send()
+        let pending = try XCTUnwrap(chat.pending.first)
+        let id = pending["turn_id"]
+        await chat.handle(["type": "run_accepted", "session_id": "other", "invocation_id": id, "turn_id": id])
+        await chat.handle(["type": "run_accepted", "invocation_id": "unrelated", "turn_id": id])
+        XCTAssertEqual(chat.localSendRevision, 0)
+        let accepted: JSONValue = ["type": "run_accepted", "session_id": "session", "invocation_id": id, "turn_id": id]
+        await chat.handle(accepted)
+        XCTAssertEqual(chat.localSendRevision, 1)
+        await chat.handle(accepted)
+        await chat.handle(["type": "runtime_snapshot", "snapshot": ["current_run_view": ["status": "running", "request_user_turn": pending]]])
+        chat.queue.stop()
+        XCTAssertTrue(chat.pending.isEmpty)
+        XCTAssertEqual(chat.localSendRevision, 1)
+    }
+    func testRejectedInvocationCannotConfirmThisOrTheNextSend() async throws {
+        let chat = model()
+        chat.draft = "First"
+        _ = await chat.send()
+        let rejected = try XCTUnwrap(chat.pending.first)["turn_id"]
+        await chat.handle(["type": "run_rejected", "invocation_id": rejected, "message": "Rejected"])
+        XCTAssertTrue(chat.pending.isEmpty)
+        chat.draft = "Second"
+        _ = await chat.send()
+        let next = try XCTUnwrap(chat.pending.first)["turn_id"]
+        await chat.handle(["type": "run_accepted", "invocation_id": rejected, "turn_id": "wrong"])
+        XCTAssertEqual(chat.localSendRevision, 0)
+        await chat.handle(["type": "run_accepted", "invocation_id": next, "turn_id": "server-id"])
+        XCTAssertEqual(chat.pending.first?["turn_id"], "server-id")
+        XCTAssertEqual(chat.localSendRevision, 1)
+    }
+    func testRuntimeUserTurnCanConfirmBeforeTheReceipt() async throws {
+        let chat = model()
+        chat.draft = "Compare these options"
+        _ = await chat.send()
+        let user = try XCTUnwrap(chat.pending.first)
+        let snapshot: JSONValue = ["type": "runtime_snapshot", "snapshot": ["current_run_view": ["status": "running", "user_turns": [user]]]]
+        await chat.handle(snapshot)
+        await chat.handle(snapshot)
+        chat.queue.stop()
+        XCTAssertTrue(chat.pending.isEmpty)
+        XCTAssertEqual(chat.localSendRevision, 1)
+        await chat.handle(["type": "run_accepted", "invocation_id": user["turn_id"], "turn_id": user["turn_id"]])
+        XCTAssertEqual(chat.localSendRevision, 1)
+    }
+    func testRecentUserTurnConfirmsOnceEvenIfReceiptWasLost() async throws {
+        let chat = model()
+        chat.draft = "Compare these options"
+        _ = await chat.send()
+        let user = try XCTUnwrap(chat.pending.first)
+        let id = user["turn_id"]
+        let assistant: JSONValue = ["turn_id": id, "role": "assistant"]
+        let unrelated = try JSONValue.array([assistant]).encoded
+        StubURLProtocol.handler = { _ in (200, unrelated) }
+        await chat.loadHistory()
+        XCTAssertEqual(chat.localSendRevision, 0)
+        XCTAssertEqual(chat.pending, [user])
+        let settled = try JSONValue.array([user, assistant]).encoded
+        StubURLProtocol.handler = { _ in (200, settled) }
+        await chat.loadHistory()
+        XCTAssertEqual(chat.localSendRevision, 1)
+        XCTAssertTrue(chat.pending.isEmpty)
+        await chat.loadHistory()
+        await chat.handle(["type": "run_accepted", "invocation_id": id, "turn_id": id])
+        XCTAssertEqual(chat.localSendRevision, 1)
     }
     func testEmptyRefreshClearsRemovedConversation() async throws {
         let chat = model()

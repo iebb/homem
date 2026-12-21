@@ -242,3 +242,218 @@ import XCTest
         }
     }
 }
+
+@MainActor final class ChatDirectoryTests: XCTestCase {
+    private func makeStore() -> AppStore {
+        let suite = "chat-directory-tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(vault: AccountVault(defaults: defaults), restore: false)
+        store.api = APIClient(baseURL: URL(string: "https://directory.invalid/api")!)
+        store.api?.credentialAccount = "first"
+        store.bots = [Record(value: ["id": "atlas", "display_name": "Atlas"]), Record(value: ["id": "mika", "display_name": "Mika"])]
+        store.selectedBotID = "atlas"
+        return store
+    }
+
+    func testSearchIsLocalAndPreservesLoadedOrderAndBoundaryOnReturn() async {
+        let store = makeStore()
+        var requests: [[String: String]] = []
+        let directory = ChatDirectory { _, path, parameters in
+            XCTAssertEqual(path, "/bots/atlas/sessions")
+            requests.append(parameters)
+            if parameters["cursor"] == nil {
+                return ["items": [
+                    ["id": "dates", "title": "Kyoto · travel dates", "message": "garden"],
+                    ["id": "dates", "title": "Duplicate"],
+                    ["id": "agent", "title": "Packing list", "description": "garden"]
+                ], "next_cursor": "opaque+/="]
+            }
+            return ["items": [
+                ["id": "agent", "title": "Overlap"],
+                ["id": "garden", "title": "Kyoto · garden shortlist"],
+                ["id": "garden", "title": "Duplicate"]
+            ]]
+        }
+        await directory.activate(in: store)
+        XCTAssertEqual(directory.sessions.map(\.id), ["dates", "agent"])
+        directory.query = " \n  "
+        XCTAssertEqual(directory.listing.matches.count, 2)
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: false))
+        directory.query = "kyoto"
+        XCTAssertEqual(directory.listing.matches.map(\.id), ["dates"])
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: false))
+        directory.query = "  GaRDeN  "
+        XCTAssertTrue(directory.listing.matches.isEmpty)
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: true))
+        XCTAssertEqual(requests.count, 1)
+        await directory.loadOlder(in: store)
+        await directory.activate(in: store) // Reappearing after returning from a result.
+        XCTAssertEqual(directory.query, "  GaRDeN  ")
+        XCTAssertEqual(directory.listing.matches.map(\.id), ["garden"])
+        XCTAssertEqual(directory.listing.footer, .none)
+        await directory.loadOlder(in: store)
+        directory.query = ""
+        XCTAssertEqual(directory.listing.matches.map(\.title), ["Kyoto · travel dates", "Packing list", "Kyoto · garden shortlist"])
+        directory.query = "not present"
+        XCTAssertEqual(directory.listing.footer, .noMatches)
+        #if os(macOS)
+        let base = ["limit": "100"]
+        #else
+        let base = ["limit": "50", "types": "chat,discuss,acp_agent,schedule"]
+        #endif
+        XCTAssertEqual(requests, [base, base.merging(["cursor": "opaque+/="]) { _, new in new }])
+    }
+
+    func testOnlySuccessfulExhaustedBlankBrowseShowsEmptyInbox() async {
+        let store = makeStore()
+        var attempts = 0
+        let directory = ChatDirectory { _, _, _ in
+            attempts += 1
+            if attempts == 1 { return ["items": [], "next_cursor": "continue"] }
+            return ["items": []]
+        }
+        await directory.activate(in: store)
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: false))
+        directory.query = "Idea"
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: true))
+        await directory.loadOlder(in: store)
+        XCTAssertEqual(directory.listing.footer, .noMatches)
+        directory.query = "   "
+        XCTAssertEqual(directory.listing.footer, .empty)
+        store.bots = []
+        await directory.activate(in: store)
+        XCTAssertNil(directory.scope)
+        XCTAssertTrue(directory.query.isEmpty)
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testRetryTargetsOnlyTheFailedReadAndPreservesMatches() async {
+        let store = makeStore()
+        var cursors: [String?] = []
+        let directory = ChatDirectory { _, _, parameters in
+            cursors.append(parameters["cursor"])
+            switch cursors.count {
+            case 1, 3: throw URLError(.notConnectedToInternet)
+            case 2: return ["items": [["id": "1", "title": "Trip dates"]], "next_cursor": "older"]
+            default: return ["items": [["id": "2", "title": "Trip ideas"]], "next_cursor": "oldest"]
+            }
+        }
+        await directory.activate(in: store)
+        XCTAssertEqual(directory.listing.footer, .failed(older: false))
+        directory.query = " Trip "
+        await directory.retry(in: store)
+        await directory.loadOlder(in: store)
+        XCTAssertEqual(directory.listing.footer, .failed(older: true))
+        XCTAssertEqual(directory.listing.matches.map(\.id), ["1"])
+        directory.query = " ideas "
+        XCTAssertEqual(directory.listing.footer, .failed(older: true))
+        await directory.activate(in: store)
+        await directory.retry(in: store)
+        await directory.retry(in: store)
+        XCTAssertEqual(directory.query, " ideas ")
+        XCTAssertEqual(directory.listing.matches.map(\.id), ["2"])
+        XCTAssertEqual(directory.listing.footer, .more(noMatches: false))
+        XCTAssertEqual(directory.nextCursor, "oldest")
+        XCTAssertEqual(cursors, [nil, nil, "older", "older"])
+    }
+
+    func testRefreshDuringPagingCoalescesAndDisjointHeadRestoresCursor() async throws {
+        let store = makeStore()
+        let started = expectation(description: "older page in flight")
+        var parked: CheckedContinuation<JSONValue, Never>?
+        var reads: [String?] = []
+        let directory = ChatDirectory { _, _, parameters in
+            reads.append(parameters["cursor"])
+            switch reads.count {
+            case 1: return ["items": [["id": "a"]], "next_cursor": "older"]
+            case 2: return await withCheckedContinuation { parked = $0; started.fulfill() }
+            case 3: return ["items": [["id": "new"], ["id": "a"]], "next_cursor": "joined"]
+            default: return ["items": [["id": "unrelated"]], "next_cursor": "fill-gap"]
+            }
+        }
+        await directory.activate(in: store)
+        let older = Task { await directory.loadOlder(in: store) }
+        await fulfillment(of: [started], timeout: 3)
+        await directory.refresh(in: store)
+        await directory.refresh(in: store)
+        let page = try XCTUnwrap(parked)
+        page.resume(returning: ["items": [["id": "b"]]])
+        await older.value
+        XCTAssertEqual(reads, [nil, "older", nil])
+        XCTAssertEqual(directory.sessions.map(\.id), ["new", "a", "b"])
+        XCTAssertNil(directory.nextCursor)
+        await directory.refresh(in: store)
+        XCTAssertEqual(directory.sessions.map(\.id), ["unrelated"])
+        XCTAssertEqual(directory.nextCursor, "fill-gap")
+    }
+
+    func testDelayedPageCannotAppendAcrossAccountsWithReusedIDs() async throws {
+        let store = makeStore()
+        let second = APIClient(baseURL: URL(string: "https://directory.invalid/api")!)
+        second.credentialAccount = "second"
+        let started = expectation(description: "older page in flight")
+        var late: CheckedContinuation<JSONValue, Never>?
+        var calls = 0
+        let directory = ChatDirectory { api, _, parameters in
+            calls += 1
+            if api === second { return ["items": [["id": "1", "title": "Second account"]]] }
+            if parameters["cursor"] == nil {
+                return ["items": [["id": "1", "title": "First account"]], "next_cursor": "page2"]
+            }
+            return await withCheckedContinuation { late = $0; started.fulfill() }
+        }
+        await directory.activate(in: store)
+        directory.query = "first"
+        let oldActivity = directory.activity
+        let pending = Task { await directory.loadOlder(in: store) }
+        await fulfillment(of: [started], timeout: 3)
+        let page = try XCTUnwrap(late)
+        XCTAssertEqual(directory.listing.footer, .loading)
+        XCTAssertEqual(directory.listing.matches.map(\.id), ["1"])
+        await directory.loadOlder(in: store)
+        await directory.refresh(in: store)
+        XCTAssertEqual(calls, 2)
+        store.api = second
+        await directory.activate(in: store)
+        XCTAssertFalse(directory.activity === oldActivity)
+        XCTAssertEqual(directory.query, "")
+        XCTAssertNil(directory.nextCursor)
+        page.resume(returning: ["items": [["id": "2", "title": "Private"]], "next_cursor": "page3"])
+        await pending.value
+        XCTAssertEqual(directory.sessions.map(\.title), ["Second account"])
+        XCTAssertEqual(directory.listing.footer, .none)
+        XCTAssertNil(directory.nextCursor)
+    }
+
+    func testSwitchingAgentAndBackRejectsPreviousGenerationAndWorkspaceReset() async throws {
+        let store = makeStore()
+        let started = expectation(description: "first agent in flight")
+        var late: CheckedContinuation<JSONValue, Never>?
+        var calls = 0
+        let directory = ChatDirectory { _, path, _ in
+            calls += 1
+            if calls == 1 { return await withCheckedContinuation { late = $0; started.fulfill() } }
+            return ["items": [["id": "same", "title": .string(path + String(calls))]]]
+        }
+        let pending = Task { await directory.activate(in: store) }
+        await fulfillment(of: [started], timeout: 3)
+        let first = try XCTUnwrap(late)
+        directory.query = "Atlas"
+        store.selectedBotID = "mika"
+        await directory.activate(in: store)
+        XCTAssertTrue(directory.query.isEmpty)
+        XCTAssertEqual(directory.sessions.first?.title, "/bots/mika/sessions2")
+        store.selectedBotID = "atlas"
+        await directory.activate(in: store)
+        first.resume(returning: ["items": [["id": "same", "title": "Old Atlas"]], "next_cursor": "old"])
+        await pending.value
+        XCTAssertEqual(directory.sessions.first?.title, "/bots/atlas/sessions3")
+        XCTAssertNil(directory.nextCursor)
+        directory.query = "Current"
+        store.api?.credentialAccount = "first|other-team"
+        await directory.activate(in: store)
+        XCTAssertTrue(directory.query.isEmpty)
+        XCTAssertEqual(directory.sessions.first?.title, "/bots/atlas/sessions4")
+    }
+}

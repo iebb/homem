@@ -106,6 +106,7 @@ extension ToolbarContent {
 
 /// Side toolbars need one centered avatar; a horizontal chevron squeezes it.
 private struct AvatarToolbarLabel<Avatar: View>: View {
+    var name: String? = nil
     @ViewBuilder var avatar: (CGFloat) -> Avatar
 
     @ViewBuilder var body: some View {
@@ -121,7 +122,8 @@ private struct AvatarToolbarLabel<Avatar: View>: View {
     private var horizontal: some View {
         HStack(spacing: 5) {
             avatar(Theme.toolbarAvatarSize)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+            if let name { Text(name).font(.subheadline.weight(.semibold)).lineLimit(1) }
+            Image(systemName: "chevron.down").font(.system(size: name == nil ? 9 : 10, weight: .bold)).foregroundStyle(.secondary)
         }.frame(minWidth: Theme.controlSize, minHeight: Theme.controlSize)
     }
 }
@@ -235,6 +237,7 @@ struct AgentPickerMenu: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appAccent) private var accent
     @Binding var selection: String
+    var showsName = false
     @State private var presented = false
     private var selected: Record? { store.bots.first { $0.id == selection } }
 
@@ -324,7 +327,7 @@ struct AgentPickerMenu: View {
         #endif
     }
     private var pickerLabel: some View {
-        AvatarToolbarLabel { size in
+        AvatarToolbarLabel(name: showsName ? (selected?.title ?? "Choose an agent".localized) : nil) { size in
             AgentAvatar(name: selected?.title ?? "Agent", avatarURL: selected?.value.avatarURL ?? "", size: size)
         }
     }
@@ -332,6 +335,7 @@ struct AgentPickerMenu: View {
 
 
 struct WorkspacePickerMenu: View {
+    var showsName = false
     @Environment(AppStore.self) private var store
     @Environment(\.appAccent) private var accent
     @State private var presented = false
@@ -345,7 +349,7 @@ struct WorkspacePickerMenu: View {
             #if targetEnvironment(macCatalyst)
             Label("Workspace".localized, systemImage: "person.crop.circle").labelStyle(.iconOnly)
             #else
-            AvatarToolbarLabel { size in
+            AvatarToolbarLabel(name: showsName ? store.workspaceName : nil) { size in
                 if busy { ProgressView().frame(width: size, height: size) }
                 else if store.workspace != .null {
                     AgentAvatar(name: store.workspaceName, avatarURL: store.workspace.avatarURL, size: size)

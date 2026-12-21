@@ -144,8 +144,8 @@ final class HomemUITests: XCTestCase {
     }
     @MainActor func testNewChatComposerAndKeyboardDismissal() throws {
         let app = XCUIApplication(); app.launchFixture()
-        XCTAssertTrue(app.buttons["New conversation"].waitForExistence(timeout: 10))
-        app.buttons["New conversation"].tap()
+        XCTAssertTrue(app.buttons["newConversation"].waitForExistence(timeout: 10))
+        app.buttons["newConversation"].tap()
         let message = app.textFields["newChatMessage"]
         XCTAssertTrue(message.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["startConversation"].isEnabled)
@@ -201,7 +201,7 @@ final class HomemUITests: XCTestCase {
         selectTab("Settings", in: app); app.swipeUp()
         XCTAssertTrue(app.buttons["appearancePicker"].label.contains("Dark"))
         XCTAssertTrue(app.buttons["accentPicker"].label.contains("Rose"))
-        selectTab("Chats", in: app); app.buttons["New conversation"].tap()
+        selectTab("Chats", in: app); app.buttons["newConversation"].tap()
         XCTAssertTrue(app.textFields["newChatMessage"].waitForExistence(timeout: 5))
         app.textFields["newChatMessage"].tap(); app.textFields["newChatMessage"].typeText("A little color")
         capture(app, "Dark Rose new chat")

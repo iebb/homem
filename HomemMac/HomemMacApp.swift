@@ -36,6 +36,7 @@ struct MacWindowActions {
     var newChat: () -> Void
     var openTool: (ChatWorkspaceTool) -> Void
     var split: (ChatWorkspaceTool) -> Void
+    var canCreateChat = true
 }
 private struct MacWindowActionsKey: FocusedValueKey { typealias Value = MacWindowActions }
 extension FocusedValues {
@@ -48,7 +49,7 @@ struct MacWorkspaceCommands: Commands {
     @FocusedValue(\.macWorkspace) private var actions
     var body: some Commands {
         CommandGroup(after: .newItem) {
-            Button("New Conversation") { actions?.newChat() }.keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions == nil)
+            Button("New chat".localized) { actions?.newChat() }.keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions?.canCreateChat != true)
         }
         CommandMenu("Workspace") {
             ForEach(ChatWorkspaceTool.allCases) { tool in
@@ -89,16 +90,15 @@ struct MacWorkspace: View {
     @Environment(AppStore.self) private var store
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    @State private var sessions: [Record] = []
-    @State private var search = ""
+    @State private var directory = ChatDirectory()
     @State private var section = "chats"
-    @State private var loading = false
     @State private var error: String?
-    @State private var newChat = false
+    @State private var creation: ChatDirectory.Scope?
     @State private var rename: Record?
     @State private var newTitle = ""
     @State private var delete: Record?
     @SceneStorage("nativeWindowID") private var windowID = UUID().uuidString
+    private var scope: ChatDirectory.Scope? { ChatDirectory.Scope(store) }
     private var botID: String { store.selectedBot?.id ?? "" }
     private var workspace: AgentWorkspaceState { store.chatWorkspace(for: botID, windowID: windowID) }
     private var conversation: ChatDestination? { workspace.snapshot.conversation }
@@ -110,24 +110,35 @@ struct MacWorkspace: View {
             Group {
                 if section == "agents" { MacAgents(api: api) }
                 else if section == "library", !botID.isEmpty { MacLibrary(api: api, botID: botID) }
-                else if !botID.isEmpty { MacWorkspaceDetail(workspace: workspace, api: api, botID: botID, newChat: { newChat = true }) }
+                else if !botID.isEmpty { MacWorkspaceDetail(workspace: workspace, api: api, botID: botID, newChat: { creation = scope }).id(scope) }
                 else { ContentUnavailableView("No agents", systemImage: "person.2", description: Text("Create an agent on your Memoh server to get started.")) }
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .navigationTitle(conversation?.title ?? store.selectedBot?.title ?? "Homem")
+        .navigationTitle(conversation?.title ?? (section == "chats" ? "Chats".localized : store.selectedBot?.title ?? "Homem"))
         .navigationSubtitle(store.workspaceName)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Menu {
-                    ForEach(store.bots) { bot in
-                        Button(bot.title) { store.selectedBotID = bot.id; section = "chats" }
-                    }
-                } label: { Label(store.selectedBot?.title ?? "Agents", systemImage: "person.crop.circle") }
-                .help("Switch agent")
+                    Picker("Agent".localized, selection: Binding(get: { botID }, set: { store.selectedBotID = $0; section = "chats" })) {
+                        ForEach(store.bots) { bot in Text(bot.title).tag(bot.id) }
+                    }.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 6) {
+                        MacAvatar(name: store.selectedBot?.title ?? "Agent".localized, size: 22)
+                        Text(store.selectedBot?.title ?? "Choose an agent".localized).lineLimit(1)
+                    }.frame(minHeight: 28)
+                }
+                .disabled(store.bots.isEmpty)
+                .help("Choose agent".localized)
+                .accessibilityLabel("Choose agent".localized)
+                .accessibilityValue(store.selectedBot?.title ?? "No agent selected".localized)
+                .accessibilityIdentifier("agentPickerMenu")
             }
             ToolbarItemGroup {
-                Button { newChat = true } label: { Image(systemName: "square.and.pencil") }.help("New conversation")
+                Button { creation = scope } label: { Image(systemName: "square.and.pencil") }
+                    .help("New chat".localized).accessibilityLabel("New chat".localized)
+                    .accessibilityIdentifier("newConversation").disabled(scope == nil)
                 Menu {
                     ForEach(ChatWorkspaceTool.allCases) { tool in Button("Split with \(tool.title)", systemImage: tool.symbol) { split(tool) } }
                     Divider()
@@ -141,55 +152,86 @@ struct MacWorkspace: View {
                 } label: { Image(systemName: "macwindow.badge.plus") }.help("Open a separate window")
             }
         }
-        .focusedSceneValue(\.macWorkspace, MacWindowActions(newChat: { newChat = true }, openTool: open, split: split))
-        .sheet(isPresented: $newChat) {
-            MacNewConversation(api: api, botID: botID, botName: store.selectedBot?.title ?? "Agent") { destination in
-                workspace.snapshot.conversation = destination; section = "chats"; Task { await load() }
+        .focusedSceneValue(\.macWorkspace, MacWindowActions(newChat: { creation = scope }, openTool: open, split: split, canCreateChat: scope != nil))
+        .onChange(of: scope) { _, current in
+            if creation != current { creation = nil }
+        }
+        .sheet(item: $creation) { origin in
+            MacNewConversation(api: api, botID: origin.botID, botName: store.bots.first(where: { $0.id == origin.botID })?.title ?? "Agent".localized) { destination in
+                guard store.api === api, origin == scope, destination.botID == origin.botID, directory.scope == origin else { return }
+                workspace.snapshot.conversation = destination
+                section = "chats"
+                Task { await directory.refresh(in: store) }
             }
         }
-        .alert("Rename Conversation", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } })) {
-            TextField("Title", text: $newTitle)
-            Button("Cancel", role: .cancel) { rename = nil }
-            Button("Save") { if let item = rename { Task { await mutate(item, method: "PATCH", body: ["title": .string(newTitle)]) }; rename = nil } }
+        .alert("Rename conversation".localized, isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } }), presenting: rename) { item in
+            TextField("Title".localized, text: $newTitle)
+            Button("Cancel".localized, role: .cancel) { rename = nil }
+            Button("Save".localized) { update(item, title: newTitle) }
         }
-        .alert("Delete Conversation?", isPresented: Binding(get: { delete != nil }, set: { if !$0 { delete = nil } })) {
-            Button("Cancel", role: .cancel) { delete = nil }
-            Button("Delete", role: .destructive) {
-                if let item = delete { Task { await mutate(item, method: "DELETE") }; delete = nil }
-            }
-        } message: { Text("This removes the conversation from the server.") }
-        .task(id: botID) { await load() }
+        .alert("Delete conversation?".localized, isPresented: Binding(get: { delete != nil }, set: { if !$0 { delete = nil } }), presenting: delete) { item in
+            Button("Cancel".localized, role: .cancel) { delete = nil }
+            Button("Delete".localized, role: .destructive) { update(item, title: nil) }
+        } message: { item in
+            Text(AppLocalization.format("“%@” will be permanently deleted.", item.title))
+        }
+        .modifier(ChatDirectoryActivity(directory: directory))
+        .task(id: scope) {
+            guard !Task.isCancelled, store.api === api else { return }
+            if directory.scope != scope { rename = nil; delete = nil; newTitle = ""; error = nil }
+            await directory.activate(in: store)
+        }
     }
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            TextField("Search conversations", text: $search).textFieldStyle(.roundedBorder).padding(12)
+            if let scope, scope == directory.scope {
+                ChatTitleSearch(query: $directory.query).padding(12)
+            }
             List(selection: Binding<String?>(get: {
                 section == "chats" ? conversation.map { "session|" + $0.sessionID } ?? "chats" : section
             }, set: { value in
                 guard let value else { return }
-                if value.hasPrefix("session|"), let session = sessions.first(where: { "session|" + $0.id == value }) {
-                    workspace.snapshot.conversation = route(session); section = "chats"
+                if value.hasPrefix("session|") {
+                    guard directory.scope == scope, let session = directory.sessions.first(where: { "session|" + $0.id == value }) else { return }
+                    workspace.snapshot.conversation = route(session)
+                    section = "chats"
                 } else { section = value }
             })) {
                 Section {
-                    Label("Chats", systemImage: "bubble.left.and.bubble.right").tag("chats")
-                    Label("Agents", systemImage: "person.2").tag("agents")
-                    Label("Library", systemImage: "books.vertical").tag("library")
+                    Label("Chats".localized, systemImage: "bubble.left.and.bubble.right").tag("chats")
+                    Label("Agents".localized, systemImage: "person.2").tag("agents")
+                    Label("Library".localized, systemImage: "books.vertical").tag("library")
                 }
                 Section("Recent Conversations") {
-                    ForEach(sessions.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { session in
-                        Label(session.title, systemImage: "bubble.left")
-                            .lineLimit(1).padding(.vertical, 3).tag("session|" + session.id)
-                        .contextMenu {
-                            Button("Open in New Window") { openConversation(route(session)) }
-                            Button("Open in Split") { workspace.snapshot.panes.append(WorkspacePane(tool: .chat, botID: botID, conversation: route(session))) }
-                            Button("Rename") { newTitle = session.title; rename = session }
-                            Button("Delete", role: .destructive) { delete = session }
+                    if let error = error ?? store.error { Text(error).font(.caption).foregroundStyle(.red) }
+                    if let scope, scope == directory.scope {
+                        if let error = directory.mutationError { Text(error).font(.caption).foregroundStyle(.red) }
+                        let listing = directory.listing
+                        ForEach(listing.matches) { session in
+                            ChatDirectoryRow(session: session, working: directory.activity.running.contains(session.id))
+                                .tag("session|" + session.id)
+                                .accessibilityIdentifier("conversation_" + session.id)
+                                .help(session.title)
+                                .contextMenu {
+                                    Button("Open in new window".localized) {
+                                        if self.scope == scope { openConversation(route(session)) }
+                                    }
+                                    Button("Open in Split") {
+                                        if self.scope == scope { workspace.snapshot.panes.append(WorkspacePane(tool: .chat, botID: botID, conversation: route(session))) }
+                                    }
+                                    Button("Rename".localized, systemImage: "pencil") { newTitle = session.title; rename = session }
+                                    Button("Delete".localized, systemImage: "trash", role: .destructive) { delete = session }
+                                }
                         }
+                        if listing.footer != .none {
+                            ChatDirectoryFooter(directory: directory, state: listing.footer, hasRows: !listing.matches.isEmpty) {
+                                creation = scope
+                            }
+                        }
+                    } else if store.loading || scope != nil {
+                        ChatDirectoryFooter(directory: directory, state: .loading, hasRows: false) {}
                     }
-                    if loading { ProgressView().controlSize(.small) }
-                    if let error { Text(error).font(.caption).foregroundStyle(.red); Button("Retry") { Task { await load() } } }
                 }
             }.listStyle(.sidebar)
             Divider()
@@ -207,30 +249,19 @@ struct MacWorkspace: View {
                 Button("Accounts & Settings…") { openSettings() }
             } label: {
                 Text(store.accountName)
-            }.menuStyle(.borderlessButton).frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                .accessibilityLabel("Account: \(store.accountName)")
+            }.menuStyle(.borderlessButton).frame(maxWidth: .infinity, minHeight: 28, alignment: .leading).padding(12)
+                .accessibilityLabel("Account".localized).accessibilityValue(store.accountName)
+                .accessibilityIdentifier("workspacePicker").help("Workspace".localized)
         }
     }
     private func route(_ record: Record) -> ChatDestination {
-        ChatDestination(botID: botID, sessionID: record.id, title: record.title, botName: store.selectedBot?.title ?? "Agent")
+        ChatDestination(botID: botID, sessionID: record.id, title: record.title, botName: store.selectedBot?.title ?? "Agent".localized)
     }
-    private func load() async {
-        guard !botID.isEmpty else { return }
-        let id = botID; loading = true; defer { loading = false }
-        do {
-            let records = try await api.call("/bots/\(id.pathComponent)/sessions", query: ["limit": "100"]).items.map(Record.init)
-            guard id == botID else { return }; sessions = records; error = nil
-        } catch { if id == botID { self.error = error.localizedDescription } }
-    }
-    private func mutate(_ item: Record, method: String, body: JSONValue? = nil) async {
-        do {
-            _ = try await api.call("/bots/\(botID.pathComponent)/sessions/\(item.id.pathComponent)", method: method, body: body)
-            if conversation?.sessionID == item.id {
-                if method == "DELETE" { workspace.snapshot.conversation = nil }
-                else { workspace.snapshot.conversation?.title = newTitle }
-            }
-            await load()
-        } catch { self.error = error.localizedDescription }
+    private func update(_ item: Record, title: String?) {
+        Task { [scope] in
+            guard scope == directory.scope else { return }
+            _ = await directory.update(item, title: title, in: store, windowID: windowID)
+        }
     }
     private func split(_ tool: ChatWorkspaceTool) {
         workspace.snapshot.panes.append(WorkspacePane(tool: tool, botID: botID, conversation: tool == .chat ? conversation : nil))
@@ -292,9 +323,9 @@ struct MacPane: View {
                     else {
                         VStack(spacing: 16) {
                             MacAvatar(name: "Homem", size: 52)
-                            Text("Start a conversation").font(.title2.weight(.semibold))
-                            Text("Choose a recent chat or start something new.").foregroundStyle(.secondary)
-                            Button("New Conversation", action: newChat).buttonStyle(.borderedProminent)
+                            Text("Choose a conversation".localized).font(.title2.weight(.semibold))
+                            Text("Choose a conversation or start a new one.".localized).foregroundStyle(.secondary)
+                            Button("New chat".localized, action: newChat).buttonStyle(.borderedProminent)
                         }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 case .files: MacFiles(api: api, botID: botID, initialPath: directory)

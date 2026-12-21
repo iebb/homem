@@ -9,6 +9,7 @@ extension JSONValue {
 }
 
 struct RuntimeState {
+    private(set) var snapshotRevision = 0
     var epoch = ""
     var sequence: Double = 0
     var run: JSONValue = .null
@@ -19,6 +20,7 @@ struct RuntimeState {
     mutating func apply(_ event: JSONValue) {
         if event["type"] == "runtime_dropped" { needsSnapshot = true; return }
         if event["type"] == "runtime_snapshot" {
+            snapshotRevision &+= 1
             needsSnapshot = false
             let snap = event["snapshot"]
             epoch = snap["epoch"].string.nonEmpty ?? event["epoch"].string
@@ -75,7 +77,13 @@ struct RuntimeState {
     var pending: [JSONValue] = []
     var connection = "Connecting"
     var error: String?
-    var loading = false
+    private(set) var localSendRevision = 0
+    private(set) var historyLoaded = false
+    private(set) var historyFailure: String?
+    var earlierFailure: String? { failedEarlier?.boundary == earlierBoundary ? failedEarlier?.message : nil }
+    var loadingRecent: Bool { recentRead != nil }
+    var loadingEarlier: Bool { earlierRead != nil }
+    var loading: Bool { loadingRecent || loadingEarlier }
     var hasMore = false
     var models: [Record] = []
     var modelID = ""
@@ -86,9 +94,38 @@ struct RuntimeState {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reliable: [String: JSONValue] = [:]
-    private var isStopped = false
-    private var historyVersion = 0
+    private var lifetime: UUID? = UUID()
+    private var isStopped: Bool { lifetime == nil }
+    private var recentRead: UUID?
+    private var earlierRead: UUID?
+    private struct HistoryBoundary: Equatable {
+        let rowID: String
+        let cursor: String
+    }
+    private var failedEarlier: (boundary: HistoryBoundary, message: String)?
+    private var earlierBoundary: HistoryBoundary? {
+        guard let first = history.first else { return nil }
+        for key in ["id", "turn_id"] where !first[key].isNull && !first[key].scalar.isEmpty {
+            return HistoryBoundary(rowID: first.chatTurnID, cursor: first[key].scalar)
+        }
+        return nil
+    }
+    private var canReadHistory: Bool { !isStopped && !api.signedOut && !Task.isCancelled }
     var active: Bool { runtime.active || !pending.isEmpty }
+    /// A list subscription knows only that a run is active. A conversation
+    /// needs a live, actionable request before it can ask *you* to respond.
+    var activityLabel: String? {
+        guard connection == "Connected", !runtime.needsSnapshot, runtime.active else { return nil }
+        guard runtime.run["status"] == "waiting_decision" else { return "Working…".localized }
+        let actionable = runtime.messages.contains { message in
+            let approval = message["approval"]
+            let input = message["user_input"]
+            return (approval["status"] == "pending" && approval["can_approve"].bool && !approval["approval_id"].string.isEmpty)
+                || (input["status"] == "pending" && input["can_respond"].bool
+                    && !input["user_input_id"].string.isEmpty && !input["questions"].array.isEmpty)
+        }
+        return (actionable ? "Waiting for your response" : "Waiting for a response").localized
+    }
     var prefix: String { "/bots/\(botID.pathComponent)" }
     var sessionPath: String { prefix + "/sessions/\(sessionID.pathComponent)" }
     init(api: APIClient, botID: String, sessionID: String) {
@@ -98,10 +135,14 @@ struct RuntimeState {
     }
     func saveDraft() { if !api.signedOut { try? Keychain.save(draft.isEmpty ? nil : draft, account: "draft|\(api.draftScope)|\(botID)|\(sessionID)") } }
     func start() async {
-        isStopped = false
+        guard !Task.isCancelled, !api.signedOut else { return }
+        let id = UUID()
+        lifetime = id
         queue.start()
-        await loadHistory()
+        if historyFailure == nil { await loadHistory() }
+        guard lifetime == id, canReadHistory else { return }
         await loadModels()
+        guard lifetime == id, canReadHistory else { return }
         connect()
     }
     func loadModels() async {
@@ -112,7 +153,8 @@ struct RuntimeState {
     }
     func stop() {
         saveDraft(); queue.stop()
-        isStopped = true; receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil); socket = nil
+        recentRead = nil; earlierRead = nil
+        lifetime = nil; receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil); socket = nil
     }
     func connect() {
         receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil)
@@ -161,39 +203,92 @@ struct RuntimeState {
         try await write(value)
     }
     func loadHistory(older: Bool = false) async {
-        guard !older || !loading else { return }
-        historyVersion += 1
-        let version = historyVersion
-        let wasEmpty = history.isEmpty
-        loading = true
-        defer { if version == historyVersion { loading = false } }
+        if older {
+            guard let boundary = earlierBoundary else { return }
+            await readHistory(before: boundary)
+        } else {
+            await readHistory(before: nil)
+        }
+    }
+    func retryHistory(older: Bool) async {
+        if older {
+            guard let failedEarlier else { return }
+            await readHistory(before: failedEarlier.boundary)
+        } else {
+            guard historyFailure != nil, !loadingRecent else { return }
+            await readHistory(before: nil)
+        }
+    }
+    private static let historyLimit = 50
+    private func isCurrentRead(_ id: UUID, before boundary: HistoryBoundary?) -> Bool {
+        guard canReadHistory else { return false }
+        if let boundary { return earlierRead == id && boundary == earlierBoundary }
+        return recentRead == id
+    }
+    private func readHistory(before boundary: HistoryBoundary?) async {
+        guard canReadHistory else { return }
+        let id = UUID()
+        var query = ["session_id": sessionID, "limit": String(Self.historyLimit)]
+        if let boundary {
+            guard !loadingEarlier, boundary == earlierBoundary else { return }
+            earlierRead = id
+            query["before_message_id"] = boundary.cursor
+        } else {
+            recentRead = id
+        }
+        defer {
+            if recentRead == id { recentRead = nil }
+            if earlierRead == id { earlierRead = nil }
+        }
         do {
-            var query = ["session_id": sessionID, "limit": "50"]
-            if older, let first = history.first { query["before_message_id"] = first["id"].isNull ? first["turn_id"].scalar : first["id"].scalar }
-            let items = try await api.call(prefix + "/messages", query: query).items
-            guard version == historyVersion, !Task.isCancelled else { return }
-            // Upstream returns chronological UI turns. Position is authoritative when supplied.
-            let sorted = items.sorted {
-                if !$0["turn_position"].isNull && !$1["turn_position"].isNull { return $0["turn_position"].number < $1["turn_position"].number }
-                return $0["timestamp"].string < $1["timestamp"].string
+            let response = try await api.call(prefix + "/messages", query: query)
+            guard isCurrentRead(id, before: boundary) else { return }
+            // An error body or a missing list isn't a successful empty conversation.
+            guard case .array(let items) = response["items"].isNull ? response : response["items"] else {
+                throw ClientError.invalidResponse
             }
-            if older {
-                let known = Set(history.map(\.chatTurnID))
-                history = sorted.filter { !known.contains($0.chatTurnID) } + history
-            } else if let first = sorted.first,
-                      let boundary = history.firstIndex(where: { $0.chatTurnID == first.chatTurnID }) {
-                // Refresh the recent window without discarding pages the reader
-                // already loaded. Replace its entire tail so edits/retries can
-                // still remove turns that no longer exist on the server.
-                history = Array(history[..<boundary]) + sorted
-                if boundary == 0 { hasMore = items.count == 50 }
-            } else {
-                history = sorted
-                hasMore = items.count == 50
+            mergeHistory(items, older: boundary != nil)
+            historyLoaded = true
+        } catch {
+            guard isCurrentRead(id, before: boundary), !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return }
+            if let boundary { failedEarlier = (boundary, error.localizedDescription) }
+            else { historyFailure = error.localizedDescription }
+        }
+    }
+    private func mergeHistory(_ items: [JSONValue], older: Bool) {
+        // One row per turn and role. An earlier page cannot overwrite an already visible edit.
+        var seen = older ? Set(history.map(\.chatTurnID)) : Set<String>()
+        let page = items.sorted {
+            if !$0["turn_position"].isNull && !$1["turn_position"].isNull { return $0["turn_position"].number < $1["turn_position"].number }
+            return $0["timestamp"].string < $1["timestamp"].string
+        }.filter { seen.insert($0.chatTurnID).inserted }
+        let previousBoundary = earlierBoundary
+        if older {
+            history = page + history
+            hasMore = items.count >= Self.historyLimit && earlierBoundary != nil && earlierBoundary?.cursor != previousBoundary?.cursor
+            failedEarlier = nil
+        } else {
+            // Keep previously loaded pages before the overlap. Replace the entire tail
+            // so edits, truncation and an authoritative empty response take effect.
+            var prefix = history.prefix(0)
+            if let first = page.first, let overlap = history.firstIndex(where: { seen.contains($0.chatTurnID) }) {
+                if history[overlap].chatTurnID == first.chatTurnID {
+                    prefix = history.prefix(overlap)
+                } else if !first["turn_position"].isNull {
+                    // The first turn itself was replaced. Only keep rows known to precede it.
+                    prefix = history.prefix(overlap).prefix { !$0["turn_position"].isNull && $0["turn_position"].number < first["turn_position"].number }
+                }
             }
-            if older || wasEmpty { hasMore = items.count == 50 }
-            error = nil
-        } catch { if version == historyVersion, !Task.isCancelled { self.error = error.localizedDescription } }
+            history = Array(prefix) + page
+            if prefix.isEmpty { hasMore = items.count >= Self.historyLimit && earlierBoundary != nil }
+            if earlierBoundary != previousBoundary {
+                earlierRead = nil
+                failedEarlier = nil
+            }
+            historyFailure = nil
+            reconcilePending(with: page.filter { $0["role"] == "user" })
+        }
     }
     var latestTurnID: String? {
         visibleTurns.last?.chatTurnID
@@ -224,14 +319,30 @@ struct RuntimeState {
         if draft == sentDraft { draft = ""; saveDraft() }
         return true
     }
+    // Consume the outstanding local message exactly once, even when the server
+    // reuses its invocation ID as the accepted turn ID and replays the receipt.
+    private func confirmMessage(_ invocation: String, turnID: JSONValue = .null) {
+        guard reliable.removeValue(forKey: invocation)?["type"] == "message",
+              let index = pending.firstIndex(where: { $0["turn_id"].string == invocation }) else { return }
+        if !turnID.isNull { pending[index]["turn_id"] = turnID }
+        localSendRevision &+= 1
+    }
+    private func reconcilePending(with users: [JSONValue]) {
+        guard !pending.isEmpty else { return }
+        let accepted = Set(users.compactMap { $0["turn_id"].string.nonEmpty })
+        for turn in pending where accepted.contains(turn["turn_id"].string) {
+            confirmMessage(turn["turn_id"].string)
+        }
+        pending.removeAll { accepted.contains($0["turn_id"].string) }
+    }
     func handle(_ event: JSONValue) async {
         let type = event["type"].string
         if !event["session_id"].string.isEmpty && event["session_id"].string != sessionID { return }
-        if ["run_accepted", "run_rejected", "error", "command_result", "command_error"].contains(type) {
+        if ["run_rejected", "error", "command_result", "command_error"].contains(type) {
             reliable.removeValue(forKey: event["invocation_id"].string)
         }
         if type == "run_accepted" {
-            if let i = pending.firstIndex(where: { $0["turn_id"] == event["invocation_id"] }) { pending[i]["turn_id"] = event["turn_id"] }
+            confirmMessage(event["invocation_id"].string, turnID: event["turn_id"])
             try? await write(["type": "runtime_subscribe", "session_id": .string(sessionID)])
         } else if ["error", "run_rejected", "command_error"].contains(type) {
             error = event["message"].string.nonEmpty ?? event["error"]["message"].string
@@ -247,11 +358,10 @@ struct RuntimeState {
             runtime.apply(event)
             if runtime.needsSnapshot { try? await write(["type": "runtime_subscribe", "session_id": .string(sessionID)]); return }
             if type == "runtime_snapshot" || wasActive != runtime.active || previousRun != runtime.run["run_id"] || previousSteers != runtime.run["steer_turns"] || previousUsers != runtime.run["user_turns"] { queue.scheduleRefresh() }
-            let userIDs = Set((runtime.run["user_turns"].array + [runtime.run["request_user_turn"]]).map { $0["turn_id"].string })
-            pending.removeAll { userIDs.contains($0["turn_id"].string) }
-            if wasActive && !runtime.active || type == "runtime_snapshot" && !runtime.active {
+            reconcilePending(with: runtime.run["user_turns"].array + [runtime.run["request_user_turn"]])
+            // An idle subscription must not silently consume the reader's retry.
+            if !runtime.active, wasActive || type == "runtime_snapshot", historyFailure == nil {
                 await loadHistory()
-                pending.removeAll { p in history.contains { $0["turn_id"] == p["turn_id"] } }
             }
         }
     }

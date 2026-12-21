@@ -11,7 +11,7 @@ settings:
     # Keep older Xcode Cloud SDKs buildable; Duo APIs are present in 27.1.
     'SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphone*27.1*]': '$(inherited) HOMEM_DUO_SDK'
     MACOSX_DEPLOYMENT_TARGET: '14.0'
-    MARKETING_VERSION: '1.3'
+    MARKETING_VERSION: '1.4'
     CURRENT_PROJECT_VERSION: '121'
     DEVELOPMENT_TEAM: 7P8CLHDH5G
     CODE_SIGN_STYLE: Automatic
@@ -69,6 +69,7 @@ targets:
       - path: HomemTests/RFBClientTests.swift
       - path: HomemTests/ChatQueueTests.swift
       - path: HomemTests/ChatHistoryTests.swift
+      - path: HomemTests/TranscriptPositionTests.swift
       - path: HomemTests/ModelCatalogTests.swift
       - path: HomemTests/OfficialLoginTests.swift
       - path: HomemTests/SpatialWorkspaceTests.swift
