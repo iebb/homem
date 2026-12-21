@@ -1,7 +1,7 @@
 import XCTest
 
 extension XCUIApplication {
-    func fixtureRequestCount(_ path: String) throws -> Int {
+    nonisolated func fixtureRequestCount(_ path: String) throws -> Int {
         let data = try Data(contentsOf: URL(string: "http://127.0.0.1:18765/ui/counts")!)
         let counts = try JSONSerialization.jsonObject(with: data) as? [String: Int]
         return counts?[path] ?? 0
@@ -35,8 +35,14 @@ extension XCUIApplication {
             }
             address.typeText(url)
         }
+        guard address.value as? String == url else {
+            XCTFail("The custom server must be the local UI fixture.")
+            return
+        }
         if useAccessToken {
-            buttons["serverLoginMethod"].tap()
+            let method = buttons["serverLoginMethod"]
+            if !method.isHittable { swipeUp() }
+            method.tap()
             let token = secureTextFields["serverToken"]
             XCTAssertTrue(token.waitForExistence(timeout: 5))
             token.tap(); token.typeText(fixtureUsername == "fixture-two" ? "homem-local-fixture-second-token" : "homem-local-fixture-token")

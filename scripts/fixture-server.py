@@ -46,7 +46,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.endswith("/web/ws"):
                 return self.websocket()
             value, status = ui_fixture.response(self.path, "GET", authorization=self.headers.get("Authorization", ""))
-            return self.send_json(value, status)
+            try:
+                return self.send_json(value, status)
+            except ConnectionError:
+                self.close_connection = True  # Account changes cancel outstanding reads.
         if path == "/health":
             return self.send_json({"fixture": "homem"})
         if path == "/avatars/cdn.png":
@@ -135,10 +138,13 @@ class Handler(BaseHTTPRequestHandler):
             header += bytes([len(data)])
         else:
             header += bytes([126]) + struct.pack("!H", len(data))
-        self.wfile.write(header + data)
-        self.wfile.flush()
+        # A replay step can push a delta while this handler answers a ping.
+        with self.write_lock:
+            self.wfile.write(header + data)
+            self.wfile.flush()
 
     def websocket(self):
+        self.write_lock = threading.Lock()
         key = self.headers["Sec-WebSocket-Key"]
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
         self.send_response(101)
@@ -148,10 +154,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if urlparse(self.path).path == "/api/display-test/ws":
             return self.desktop()
+        replay = None
         if self.path.startswith('/ui-api/'):
             with ui_fixture.LOCK:
-                key = 'connections:' + ui_fixture.account_key(self.headers.get('Authorization', ''))
-                ui_fixture.COUNTS[key] = ui_fixture.COUNTS.get(key, 0) + 1
+                account = ui_fixture.account_key(self.headers.get('Authorization', ''))
+                ui_fixture.count('connections:' + account)
+                if account == 'first':
+                    replay = ui_fixture.MEMOH
         seq = 1
         run = None
         try:
@@ -175,7 +184,13 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 event = json.loads(data)
                 session = event.get("session_id", "fixture-session")
+                if replay and event['type'] != 'runtime_subscribe':
+                    with ui_fixture.LOCK:
+                        if replay is ui_fixture.MEMOH:
+                            ui_fixture.count('chat:mutations')
                 if event["type"] == "runtime_subscribe":
+                    if replay and replay.subscribe(session, self.ws_send):
+                        continue
                     self.ws_send({"type": "runtime_snapshot", "session_id": session, "epoch": "fixture-epoch", "seq": seq, "snapshot": {"epoch": "fixture-epoch", "seq": seq, "current_run_view": run}})
                 elif event["type"] == "message":
                     turn_id = event["invocation_id"]
@@ -207,6 +222,10 @@ class Handler(BaseHTTPRequestHandler):
                     run = None
         except (ConnectionError, BrokenPipeError):
             return
+        finally:
+            if replay:
+                with ui_fixture.LOCK:
+                    replay.listeners.discard(self.ws_send)
 
     def desktop(self):
         # A quiet desktop: after the first frame, updates arrive only when a ping

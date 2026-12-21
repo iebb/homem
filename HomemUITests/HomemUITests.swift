@@ -274,6 +274,419 @@ final class HomemUITests: XCTestCase {
             } catch { XCTFail("Could not save release screenshot: \(error)") }
         }
     }
+    // MARK: - Sample-only Chats replay
+
+    @MainActor private func memohApp(_ scenario: String = "memoh", largeDark: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            addTeardownBlock { await MainActor.run { XCUIDevice.shared.orientation = .portrait } }
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-appearance", largeDark ? "dark" : "light"]
+        if largeDark {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityMedium.rawValue]
+        }
+        app.launchFixture(scenario: scenario, useAccessToken: true)
+        return app
+    }
+
+    @MainActor private func visible(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        if element.exists && element.isHittable { return }
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND isHittable == true"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, "Not visible: \(element)", file: file, line: line)
+    }
+
+    @MainActor private func gone(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        if !element.exists { return }
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed, "Still present: \(element)", file: file, line: line)
+    }
+
+    @MainActor private func waitForCount(_ key: String, _ expected: Int, in app: XCUIApplication) {
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            (try? app.fixtureRequestCount(key)) == expected
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed, "Expected \(expected) requests for \(key)")
+    }
+
+    @MainActor private func advance(_ stage: String) async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:18765/ui/memoh/\(stage)")!, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, "Replay step \(stage)")
+    }
+
+    @MainActor private func enterDraft(_ draft: String, in composer: XCUIElement) {
+        visible(composer)
+        composer.tap()
+        // The real draft store can survive repeated runs on the same simulator.
+        if let prior = composer.value as? String, !prior.isEmpty, prior != composer.placeholderValue {
+            composer.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: prior.count))
+        }
+        composer.typeText(draft)
+        XCTAssertEqual(composer.value as? String, draft)
+    }
+
+    /// Intentionally uses only 1.3 controls. Run on each revision with the same sample.
+    @MainActor func testMemohBaseline() {
+        let app = memohApp()
+        let dates = app.buttons["conversation_welcome"]
+        visible(dates)
+        visible(app.buttons["conversation_budget"])
+        capture(app, "Memoh-Baseline-01-Chats")
+        dates.tap()
+        visible(app.textFields["messageComposer"])
+        visible(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Leave the afternoon free")).firstMatch)
+        capture(app, "Memoh-Baseline-02-Conversation")
+    }
+
+    @MainActor func testMemohFind() throws {
+        let app = memohApp()
+        let search = app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch
+        let older = app.buttons["loadOlderChats"]
+        let garden = app.buttons["conversation_garden"]
+        let dates = app.buttons["conversation_welcome"]
+        let terminal = app.staticTexts["No matching titles"]
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'conversation_'"))
+        let query = "  GaRDeN  "
+        visible(dates)
+        visible(search)
+        search.tap(); search.typeText("  ")
+        XCTAssertTrue(dates.isHittable, "Whitespace alone should still browse the current page")
+        search.typeText("GaRDeN  ")
+        visible(app.staticTexts["No matches yet"])
+        visible(older)
+        XCTAssertEqual(rows.count, 0)
+        XCTAssertFalse(terminal.exists)
+        XCTAssertFalse(app.staticTexts["No chats yet"].exists)
+        XCTAssertEqual(try app.fixtureRequestCount("chats:kyoto-older"), 0)
+        capture(app, "Memoh-Find-01-MoreTitles")
+        older.tap()
+        visible(garden)
+        XCTAssertTrue(garden.label.contains("Kyoto · garden shortlist"))
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(search.value as? String, query)
+        XCTAssertFalse(older.exists)
+        capture(app, "Memoh-Find-02-Garden")
+        garden.tap()
+        visible(app.staticTexts["Start with the moss paths at Honen-in."])
+        let composer = app.textFields["messageComposer"]
+        visible(composer)
+        XCTAssertFalse(app.buttons["jumpToLatest"].exists)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            visible(search)
+            XCTAssertLessThan(search.frame.maxX, composer.frame.minX)
+            capture(app, "Memoh-Find-03-Sidebar")
+        } else {
+            capture(app, "Memoh-Find-03-ShortChat")
+            let back = app.buttons["backToConversations"]
+            if back.exists { back.tap() } else { app.navigationBars.buttons["Chats"].firstMatch.tap() }
+        }
+        visible(garden)
+        XCTAssertEqual(search.value as? String, query)
+        XCTAssertEqual(rows.count, 1)
+        let clear = app.buttons.matching(identifier: "clearChatSearch").firstMatch
+        visible(clear); clear.tap()
+        visible(dates)
+        XCTAssertEqual(rows.allElementsBoundByIndex.map(\.identifier), ["conversation_welcome", "conversation_budget", "conversation_studio", "conversation_briefing", "conversation_garden"])
+        search.tap(); search.typeText("zzqx")
+        visible(terminal)
+        XCTAssertEqual(rows.count, 0)
+        XCTAssertFalse(older.exists)
+        XCTAssertFalse(app.staticTexts["No chats yet"].exists)
+        XCTAssertEqual(try app.fixtureRequestCount("chats:first"), 1)
+        XCTAssertEqual(try app.fixtureRequestCount("chats:kyoto-older"), 1)
+        capture(app, "Memoh-Find-04-NoMatchingTitles")
+        clear.tap()
+        visible(dates)
+    }
+
+    @MainActor func testMemohChatRetries() throws {
+        let app = memohApp("memoh-chats")
+        let first = app.buttons["retryLoadingChats"]
+        visible(first)
+        XCTAssertEqual(first.label, "Retry loading chats")
+        XCTAssertFalse(app.staticTexts["No chats yet"].exists)
+        capture(app, "Memoh-ListRetry-01-FirstPage")
+        first.tap()
+        let dates = app.buttons["conversation_welcome"]
+        visible(dates)
+        let search = app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch
+        search.tap(); search.typeText("dates")
+        let older = app.buttons["loadOlderChats"]
+        visible(older); older.tap()
+        let retry = app.buttons["retryLoadingOlderChats"]
+        visible(retry)
+        XCTAssertEqual(retry.label, "Retry loading older chats")
+        XCTAssertTrue(dates.isHittable)
+        XCTAssertFalse(older.exists)
+        capture(app, "Memoh-ListRetry-02-OlderPage")
+        retry.tap()
+        gone(retry)
+        waitForCount("chats:kyoto-older", 2, in: app)
+        XCTAssertEqual(search.value as? String, "dates")
+        XCTAssertFalse(older.exists)
+        app.buttons["clearChatSearch"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["conversation_garden"].waitForExistence(timeout: 10))
+        XCTAssertEqual(try app.fixtureRequestCount("chats:first"), 2)
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+    }
+
+    @MainActor func testMemohSwitch() async throws {
+        let app = memohApp("memoh-switch")
+        let search = app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch
+        let agent = app.buttons["agentPickerMenu"].firstMatch
+        func holdPage(_ attempt: Int) {
+            visible(app.buttons["conversation_welcome"])
+            search.tap(); search.typeText("garden")
+            let more = app.buttons["loadOlderChats"]
+            visible(more); more.tap()
+            waitForCount("page:waiting", attempt, in: app)
+        }
+        holdPage(1)
+        agent.tap(); app.buttons["Mika"].tap()
+        visible(app.staticTexts["No chats yet"])
+        try await advance("release")
+        waitForCount("page:released", 1, in: app)
+        XCTAssertFalse(app.buttons["conversation_garden"].exists)
+        XCTAssertNotEqual(search.value as? String, "garden")
+        agent.tap(); app.buttons["Atlas"].tap()
+        holdPage(2)
+        app.buttons["workspacePicker"].tap()
+        app.buttons["manageAccounts"].tap()
+        visible(app.buttons["addAccount"])
+        app.buttons["addAccount"].tap()
+        app.signInToFixture(username: "fixture-two", useAccessToken: true)
+        let second = app.buttons.matching(NSPredicate(format: "identifier == 'conversation_welcome' AND label CONTAINS 'Second account conversation'")).firstMatch
+        visible(second)
+        try await advance("release")
+        waitForCount("page:released", 2, in: app)
+        visible(second)
+        XCTAssertNotEqual(search.value as? String, "garden")
+        XCTAssertFalse(app.buttons["conversation_garden"].exists)
+        XCTAssertFalse(app.buttons["conversation_briefing"].exists)
+        XCTAssertFalse(app.buttons["loadOlderChats"].exists)
+        capture(app, "Memoh-Switch-SecondAccount")
+    }
+
+    @MainActor func testMemohRecover() async throws {
+        let app = memohApp("memoh-recover")
+        let budget = app.buttons["conversation_budget"]
+        visible(budget); budget.tap()
+        let first = app.buttons["retryLoadingMessages"]
+        visible(first)
+        XCTAssertEqual(first.label, "Retry loading messages")
+        XCTAssertFalse(app.staticTexts["What’s on your mind?"].exists)
+        XCTAssertEqual(try app.fixtureRequestCount("history:latest"), 1)
+        capture(app, "Memoh-Recover-01-LatestFailed")
+        first.tap()
+        let latest = app.staticTexts["Friday still fits the budget."]
+        visible(latest)
+        let composer = app.textFields["messageComposer"]
+        let draft = "Compare Friday too"
+        enterDraft(draft, in: composer)
+        app.buttons["hideChatKeyboard"].tap()
+        let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
+        let earlier = app.buttons["loadEarlierMessages"]
+        for _ in 0..<12 where !earlier.isHittable { transcript.swipeDown(velocity: .fast) }
+        visible(earlier)
+        let boundary = app.staticTexts.matching(NSPredicate(format: "label == %@", "What is the budget for day 1?"))
+        visible(boundary.firstMatch)
+        earlier.tap()
+        let retry = app.buttons["retryLoadingEarlierMessages"]
+        visible(retry)
+        XCTAssertEqual(retry.label, "Retry loading earlier messages")
+        XCTAssertTrue(boundary.firstMatch.isHittable)
+        XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertEqual(try app.fixtureRequestCount("history:101"), 1)
+        capture(app, "Memoh-Recover-02-EarlierFailed")
+        let anchor = boundary.firstMatch.frame.midY
+        retry.tap()
+        gone(retry)
+        waitForCount("history:101", 2, in: app)
+        visible(boundary.firstMatch)
+        XCTAssertEqual(boundary.firstMatch.frame.midY, anchor, accuracy: 44, "Prepending lost the visible turn")
+        let jump = app.buttons["jumpToLatest"]
+        visible(jump)
+        XCTAssertEqual(jump.label, "Jump to latest")
+        let old = app.staticTexts["Start with the train fare."]
+        if !old.isHittable { transcript.swipeDown() }
+        visible(old)
+        XCTAssertEqual(boundary.count, 1)
+        XCTAssertFalse(earlier.exists)
+        XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertEqual(try app.fixtureRequestCount("history:latest"), 2, "Earlier retry must not reload the newest page")
+        XCTAssertEqual(try app.fixtureRequestCount("/ui-api/bots/atlas/messages"), 4)
+        capture(app, "Memoh-Recover-03-EarlierRestored")
+        jump.tap()
+        visible(latest)
+        try await advance("refresh")
+        waitForCount("history:latest", 3, in: app)
+        visible(latest)
+        XCTAssertEqual(composer.value as? String, draft)
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0, "A read must never send, queue, retry a turn or approve")
+    }
+
+    @MainActor func testMemohRead() async throws {
+        let app = memohApp("memoh-read")
+        let studio = app.buttons["conversation_studio"]
+        visible(studio); studio.tap()
+        let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
+        let table = app.scrollViews.matching(identifier: "chat.table").firstMatch
+        func cell(_ column: String) -> XCUIElement {
+            table.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Row 2, " + column)).firstMatch
+        }
+        let region = cell("Region"), memory = cell("Memory")
+        let jumps = app.buttons.matching(identifier: "jumpToLatest")
+        let jump = jumps.firstMatch
+        func checkRow() {
+            visible(region); visible(memory)
+            XCTAssertEqual(region.value as? String, "Madrid")
+            XCTAssertEqual(memory.value as? String, "16 GB")
+            visible(jump)
+            XCTAssertEqual(jumps.count, 1)
+            XCTAssertLessThan(memory.frame.maxY, jump.frame.minY)
+        }
+        visible(app.staticTexts["Keep the original folder until review."])
+        XCTAssertFalse(jump.exists)
+        let connections = try app.fixtureRequestCount("connections:first")
+        for _ in 0..<5 where !region.isHittable { transcript.swipeDown() }
+        visible(region)
+        // Read near the top so the row also fits in the shorter keyboard viewport.
+        let dy = transcript.frame.minY + 116 - region.frame.midY
+        if abs(dy) > 12 {
+            let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: dy < 0 ? 0.85 : 0.15))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        checkRow()
+        let anchor = region.frame.midY
+        if app.frame.width < 500 {
+            table.swipeLeft()
+            let notes = cell("Notes")
+            visible(notes)
+            XCTAssertEqual(notes.value as? String, "Use src for A|B tests")
+            XCTAssertEqual(notes.frame.midY, anchor, accuracy: 12)
+            table.swipeRight()
+            checkRow()
+        }
+        try await advance("append")
+        let appended = app.staticTexts["Reserve an hour for review."]
+        XCTAssertTrue(appended.waitForExistence(timeout: 10))
+        XCTAssertFalse(appended.isHittable)
+        checkRow()
+        XCTAssertEqual(region.frame.midY, anchor, accuracy: 16)
+        XCTAssertEqual(jump.label, "Jump to latest", "A chunk is not a new reply")
+        capture(app, "Memoh-Read-01-StreamingTable")
+        try await advance("finish")
+        XCTAssertTrue(app.buttons["sendMessage"].waitForExistence(timeout: 10))
+        waitForCount("/ui-api/bots/atlas/messages", 2, in: app)
+        let composer = app.textFields["messageComposer"]
+        enterDraft("Check Thursday", in: composer)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        checkRow()
+        XCTAssertEqual(region.frame.midY, anchor, accuracy: 24)
+        XCTAssertEqual(jump.label, "Jump to latest")
+        try await advance("reply")
+        let fresh = app.buttons.matching(NSPredicate(format: "identifier == 'jumpToLatest' AND label == 'New reply. Jump to latest.'")).firstMatch
+        visible(fresh)
+        checkRow()
+        XCTAssertEqual(region.frame.midY, anchor, accuracy: 24)
+        XCTAssertEqual(composer.value as? String, "Check Thursday")
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Your handoff plan is ready."].isHittable)
+        capture(app, "Memoh-Read-02-NewReplyKeyboard")
+        fresh.tap()
+        visible(app.staticTexts["Your handoff plan is ready."])
+        gone(jump)
+        try await advance("grow")
+        visible(app.staticTexts["Keep the backup for one week."])
+        XCTAssertFalse(jump.exists)
+        XCTAssertEqual(try app.fixtureRequestCount("connections:first"), connections, "The stream must not reconnect")
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+        capture(app, "Memoh-Read-03-Following")
+    }
+
+    /// Plain jump and live following can run independently of table and keyboard checks.
+    @MainActor func testMemohJump() async throws {
+        let app = memohApp("memoh-read")
+        let studio = app.buttons["conversation_studio"]
+        visible(studio); studio.tap()
+        let latest = app.staticTexts["Keep the original folder until review."]
+        let jump = app.buttons["jumpToLatest"]
+        visible(latest)
+        XCTAssertFalse(jump.exists)
+        let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
+        transcript.swipeDown()
+        visible(jump)
+        XCTAssertEqual(jump.label, "Jump to latest")
+        XCTAssertFalse(latest.isHittable)
+        capture(app, "Memoh-Jump-01-Reading")
+        jump.tap()
+        visible(latest); gone(jump)
+        try await advance("append")
+        visible(app.staticTexts["Reserve an hour for review."])
+        XCTAssertFalse(jump.exists)
+        capture(app, "Memoh-Jump-02-CaughtUp")
+    }
+
+    @MainActor func testMemohLargeDark() {
+        let app = memohApp(largeDark: true)
+        visible(app.buttons["conversation_welcome"])
+        visible(app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch)
+        capture(app, "Memoh-LargeDark-01-Chats")
+        let studio = app.buttons["conversation_studio"]
+        if !studio.isHittable { app.swipeUp() }
+        visible(studio); studio.tap()
+        visible(app.buttons["Allow once"])
+        visible(app.buttons["Decline"])
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Waiting for your response'")).firstMatch.waitForExistence(timeout: 10))
+        visible(app.textFields["messageComposer"])
+        capture(app, "Memoh-LargeDark-02-Approval")
+    }
+
+    @MainActor func testMemohSplit() throws {
+        let app = memohApp("memoh-split")
+        let studio = app.buttons["conversation_studio"]
+        visible(studio); studio.tap()
+        let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
+        let files = app.staticTexts["AGENTS.md"]
+        let menu = app.buttons["chatSplitView"]
+        visible(menu)
+        if !files.exists {
+            menu.tap()
+            let add = app.buttons["addPane_files"]
+            visible(add); add.tap()
+        }
+        visible(files)
+        let composer = app.textFields["messageComposer"]
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let divider = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Resize split view'")).firstMatch
+            visible(divider)
+            if transcript.frame.width > 360 {
+                let start = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 340 - transcript.frame.width, dy: 0)))
+            }
+            XCTAssertLessThan(transcript.frame.width, 400)
+            enterDraft("Check the folder", in: composer)
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        }
+        let approval = app.buttons["Allow once"]
+        if !approval.isHittable { transcript.swipeUp() }
+        visible(approval); visible(app.buttons["Decline"]); visible(composer)
+        capture(app, "Memoh-Split-01-Approval")
+        transcript.swipeDown()
+        let jump = app.buttons["jumpToLatest"]
+        visible(jump); visible(composer)
+        XCTAssertFalse(jump.frame.intersects(composer.frame))
+        capture(app, "Memoh-Split-02-Jump")
+        jump.tap()
+        visible(approval); gone(jump)
+        XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
+        menu.tap(); app.buttons["Chat only"].tap()
+        gone(files)
+    }
+
     @MainActor func testStreamingComparisonAndReopenedHistory() async throws {
         continueAfterFailure = false
         let app = XCUIApplication()
