@@ -11,6 +11,7 @@ case "$lane" in
   iPhone)
     selectors=(
       HomemTests/ChatHistoryTests
+      HomemTests/ChatQueueTests
       HomemTests/ChatDirectoryTests
       HomemTests/TranscriptPositionTests
       HomemTests/ChatSplitLayoutTests
@@ -24,7 +25,7 @@ case "$lane" in
       HomemUITests/HomemUITests/testMemohJump
       HomemUITests/HomemUITests/testMemohLargeDark
     ) ;;
-  iPad)   selectors=(HomemUITests/HomemUITests/testMemohFind HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump HomemUITests/HomemUITests/testMemohSplit) ;;
+  iPad)   selectors=(HomemUITests/HomemUITests/testMemohFind HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump HomemUITests/HomemUITests/testMemohSplit HomemUITests/HomemUITests/testMemohSplitLarge) ;;
   Before) selectors=(HomemUITests/HomemUITests/testMemohBaseline) ;;
   HomemMac)    destination='platform=macOS' ;;
   HomemVision) destination='generic/platform=visionOS' ;;
@@ -89,6 +90,23 @@ else
     fi
   fi
 
+  # Start the isolated listener before the expensive simulator boot. Never
+  # accept another process on the fixed loopback port, or expose its logs.
+  stage='loopback fixture startup'
+  python3 -B -u scripts/fixture-server.py >"$work/fixture.log" 2>&1 &
+  fixture_pid=$!
+  for attempt in {1..120}; do
+    if ! kill -0 "$fixture_pid" 2>/dev/null; then
+      reason=$(LC_ALL=C grep -Eo '^(SyntaxError|IndentationError|ImportError|ModuleNotFoundError|AttributeError|KeyError|NameError|OSError|TypeError|ValueError)' "$work/fixture.log" | sort -u || true)
+      echo "Sample server exited before binding: ${reason:-other error}." | summary
+      exit 1
+    fi
+    if grep -Fxq 'Homem fixture ready at http://127.0.0.1:18765' "$work/fixture.log"; then break; fi
+    if (( attempt == 120 )); then echo 'Sample server not ready within 60 seconds.' | summary; exit 1; fi
+    sleep 0.5
+  done
+  echo 'Isolated sample server ready.' | summary
+
   stage='dedicated simulator startup'
   model=com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro
   if [[ "$lane" == iPad ]]; then
@@ -105,18 +123,9 @@ PY
     )
   fi
   device=$(xcrun simctl create "Homem Memoh $lane" "$model")
+  defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
   xcrun simctl bootstatus "$device" -b
-
-  # This process prints the marker only after binding. Never adopt an existing listener.
-  stage='loopback fixture startup'
-  python3 -B scripts/fixture-server.py >"$work/fixture.log" 2>&1 &
-  fixture_pid=$!
-  for attempt in {1..30}; do
-    kill -0 "$fixture_pid"
-    if grep -Fxq 'Homem fixture ready at http://127.0.0.1:18765' "$work/fixture.log"; then break; fi
-    if (( attempt == 30 )); then exit 1; fi
-    sleep 0.3
-  done
+  echo "Device: $model" | summary
 
   stage='simulator checks'
   only=()
@@ -208,15 +217,18 @@ print(f'Synthetic UI screenshots: {shots}.')
 # Xcode can silently ignore an unmatched -only-testing selector.
 nodes = read(work / 'tests.json', {}).get('testNodes', [])
 seen = set()
+proofs = {'testReconnectTapIsNeverEnqueuedAndDoubleTapWritesOnlyOnce',
+          'testApprovalLocksBothActionsAndReplaysOnlyAfterMatchingSnapshot',
+          'testApprovalNeedsFreshSnapshotCurrentPermissionAndValidOption'} if lane == 'iPhone' else set()
 while nodes:
     node = nodes.pop()
     nodes.extend(node.get('children', []))
     if node.get('nodeType') == 'Test Case':
-        test = re.search(r'\b(testMemoh[A-Za-z]+)\b', node.get('name', ''))
-        if test and test[1] in ui and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
+        test = re.search(r'\b(test[A-Za-z0-9_]+)\b', node.get('name', ''))
+        if test and test[1] in ui | proofs and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
             print(test[1] + ': ' + node['result'])
     seen.update(re.findall(r'\w+', node.get('nodeIdentifier', '') + ' ' + node.get('name', '')))
-missing = expected - seen
+missing = (expected | proofs) - seen
 if missing:
     print('Missing test selectors: ' + ', '.join(sorted(missing)))
 if missing or not passed or failed or skipped or not shots:

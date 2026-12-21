@@ -340,13 +340,15 @@ struct MacApproval: View {
             } else {
                 Text("A workspace manager must approve this action.".localized).font(.callout)
             }
-        }
+        }.disabled(approval["can_approve"].bool && !model.canRespond(to: approval))
     }
     @ViewBuilder private var decisions: some View {
         Button("Allow once".localized) { respond("approve") }
         Button("Decline".localized) { respond("reject") }
     }
-    private func respond(_ decision: String, option: String = "") { Task { await model.control("tool_approval_response", extra: ["decision_id": approval["approval_id"], "decision": .string(decision), "option_id": .string(option)]) } }
+    private func respond(_ decision: String, option: String = "") {
+        Task { await model.respond(to: approval, decision: decision, option: option) }
+    }
 }
 struct MacQuestions: View {
     let input: JSONValue

@@ -247,7 +247,7 @@ struct TranscriptReader<Row: View>: View {
     }
 }
 
-/// The same control occupies a spare place beside the model selector in short
+/// The same control occupies a spare place beside the editor in short
 /// split panes. It never overlaps an approval, the transcript or the keyboard.
 struct TranscriptJumpButton: View {
     @Binding var position: TranscriptPosition
@@ -259,6 +259,24 @@ struct TranscriptJumpButton: View {
     @Environment(\.appAccent) private var accent
     private let target = Theme.controlSize
     #endif
+    @Environment(\.self) private var environment
+    private var ink: Color {
+        #if os(iOS)
+        if accent == Theme.accent(for: "system") || accent == .blue {
+            return environment.colorScheme == .dark ? Color(red: 0.40, green: 0.70, blue: 1) : Color(red: 0, green: 0.38, blue: 0.79)
+        }
+        #endif
+        return accent
+    }
+    private var foreground: Color {
+        let color = ink.resolve(in: environment)
+        let luminance = 0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        if position.newReply { return luminance > 0.179 ? .black : .white }
+        #if os(iOS)
+        if environment.colorSchemeContrast != .increased && (accent == Theme.accent(for: "system") || accent == .blue) { return ink }
+        #endif
+        return .primary
+    }
     private var name: String { (position.newReply ? "New reply. Jump to latest." : "Jump to latest").localized }
 
     var body: some View {
@@ -271,12 +289,11 @@ struct TranscriptJumpButton: View {
                         .multilineTextAlignment(.center)
                 }
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, compact ? 0 : 14).padding(.vertical, 6)
-            .frame(minWidth: compact ? min(target, 36) : nil, minHeight: min(target, 36))
-            .background(position.newReply ? accent.opacity(0.22) : Color.primary.opacity(0.07), in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(0.16), lineWidth: 1))
+            .font(compact ? .body.weight(.semibold) : .subheadline.weight(.semibold))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, compact ? 0 : 14).padding(.vertical, compact ? 0 : 6)
+            .frame(minWidth: compact ? target : nil, minHeight: compact ? target : min(target, 36))
+            .background(position.newReply ? ink : Color.primary.opacity(0.06), in: Capsule())
             .frame(minWidth: target, minHeight: target)
             .contentShape(Rectangle())
         }

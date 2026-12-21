@@ -276,7 +276,7 @@ final class HomemUITests: XCTestCase {
     }
     // MARK: - Sample-only Chats replay
 
-    @MainActor private func memohApp(_ scenario: String = "memoh", largeDark: Bool = false) -> XCUIApplication {
+    @MainActor private func memohApp(_ scenario: String = "memoh", largeDark: Bool = false, size: UIContentSizeCategory? = nil) -> XCUIApplication {
         continueAfterFailure = false
         if UIDevice.current.userInterfaceIdiom == .pad {
             XCUIDevice.shared.orientation = .landscapeLeft
@@ -284,8 +284,8 @@ final class HomemUITests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launchArguments = ["-appearance", largeDark ? "dark" : "light"]
-        if largeDark {
-            app.launchArguments += ["-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityMedium.rawValue]
+        if let category = size ?? (largeDark ? UIContentSizeCategory.accessibilityMedium : nil) {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", category.rawValue]
         }
         app.launchFixture(scenario: scenario, useAccessToken: true)
         return app
@@ -354,7 +354,7 @@ final class HomemUITests: XCTestCase {
         visible(search)
         search.tap(); search.typeText("  ")
         XCTAssertTrue(dates.isHittable, "Whitespace alone should still browse the current page")
-        search.typeText("GaRDeN  ")
+        search.typeText("GaRDeN "); search.typeText(" "); search.typeText("\n")
         visible(app.staticTexts["No matches yet"])
         visible(older)
         XCTAssertEqual(rows.count, 0)
@@ -413,7 +413,7 @@ final class HomemUITests: XCTestCase {
         let dates = app.buttons["conversation_welcome"]
         visible(dates)
         let search = app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch
-        search.tap(); search.typeText("dates")
+        search.tap(); search.typeText("dates\n")
         let older = app.buttons["loadOlderChats"]
         visible(older); older.tap()
         let retry = app.buttons["retryLoadingOlderChats"]
@@ -439,7 +439,7 @@ final class HomemUITests: XCTestCase {
         let agent = app.buttons["agentPickerMenu"].firstMatch
         func holdPage(_ attempt: Int) {
             visible(app.buttons["conversation_welcome"])
-            search.tap(); search.typeText("garden")
+            search.tap(); search.typeText("garden\n")
             let more = app.buttons["loadOlderChats"]
             visible(more); more.tap()
             waitForCount("page:waiting", attempt, in: app)
@@ -450,7 +450,8 @@ final class HomemUITests: XCTestCase {
         try await advance("release")
         waitForCount("page:released", 1, in: app)
         XCTAssertFalse(app.buttons["conversation_garden"].exists)
-        XCTAssertNotEqual(search.value as? String, "garden")
+        visible(search)
+        XCTAssertTrue((search.value as? String ?? "").isEmpty)
         agent.tap(); app.buttons["Atlas"].tap()
         holdPage(2)
         app.buttons["workspacePicker"].tap()
@@ -463,7 +464,8 @@ final class HomemUITests: XCTestCase {
         try await advance("release")
         waitForCount("page:released", 2, in: app)
         visible(second)
-        XCTAssertNotEqual(search.value as? String, "garden")
+        visible(search)
+        XCTAssertTrue((search.value as? String ?? "").isEmpty)
         XCTAssertFalse(app.buttons["conversation_garden"].exists)
         XCTAssertFalse(app.buttons["conversation_briefing"].exists)
         XCTAssertFalse(app.buttons["loadOlderChats"].exists)
@@ -645,46 +647,70 @@ final class HomemUITests: XCTestCase {
         capture(app, "Memoh-LargeDark-02-Approval")
     }
 
-    @MainActor func testMemohSplit() throws {
-        let app = memohApp("memoh-split")
+    /// The two adjacent native sizes straddle 1.5× default body text. Report
+    /// the UIFont metric rather than describing either as an exact 150% zoom.
+    @MainActor func testMemohSplit() throws { try checkDecisionPane(size: .extraExtraExtraLarge) }
+    @MainActor func testMemohSplitLarge() throws { try checkDecisionPane(size: .accessibilityMedium) }
+
+    @MainActor private func checkDecisionPane(size: UIContentSizeCategory) throws {
+        let app = memohApp("memoh-split", size: size)
         let studio = app.buttons["conversation_studio"]
+        if studio.waitForExistence(timeout: 10), !studio.isHittable { app.buttons["conversation_welcome"].swipeUp() }
         visible(studio); studio.tap()
         let transcript = app.descendants(matching: .any).matching(identifier: "chatTranscript").firstMatch
-        let files = app.staticTexts["AGENTS.md"]
+        let files = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Studio notes.md'")).firstMatch
         let menu = app.buttons["chatSplitView"]
+        let divider = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Resize split view'")).firstMatch
         visible(menu)
-        if !files.exists {
+        if !divider.exists {
             menu.tap()
-            let add = app.buttons["addPane_files"]
+            let add = app.buttons.matching(NSPredicate(format: "identifier == 'addPane_files' OR label == 'Files'")).firstMatch
             visible(add); add.tap()
         }
-        visible(files)
+        visible(files); visible(divider)
+        XCTAssertLessThan(divider.frame.width, divider.frame.height)
         let composer = app.textFields["messageComposer"]
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            let divider = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Resize split view'")).firstMatch
-            visible(divider)
-            if transcript.frame.width > 360 {
-                let start = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 340 - transcript.frame.width, dy: 0)))
-            }
-            XCTAssertLessThan(transcript.frame.width, 400)
-            enterDraft("Check the folder", in: composer)
-            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        if transcript.frame.width > 301 {
+            let start = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 245 - transcript.frame.width, dy: 0)), withVelocity: .slow, thenHoldForDuration: 0.1)
         }
-        let approval = app.buttons["Allow once"]
-        if !approval.isHittable { transcript.swipeUp() }
-        visible(approval); visible(app.buttons["Decline"]); visible(composer)
-        capture(app, "Memoh-Split-01-Approval")
+        let width = transcript.frame.width
+        let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: UITraitCollection(preferredContentSizeCategory: size)).pointSize
+        let prefix = "Memoh-Split-\(Int(width.rounded()))pt-Body\(Int(body.rounded()))"
+        capture(app, prefix + "-01-Approval")
+        XCTAssertEqual(width, 300, accuracy: 1)
+        let approval = app.buttons["Allow once"], decline = app.buttons["Decline"]
+        let stop = app.buttons["Response controls"]
+        visible(approval); visible(decline); visible(composer); visible(stop)
         transcript.swipeDown()
         let jump = app.buttons["jumpToLatest"]
         visible(jump); visible(composer)
-        XCTAssertFalse(jump.frame.intersects(composer.frame))
-        capture(app, "Memoh-Split-02-Jump")
+        capture(app, prefix + "-02-Reading")
+        visible(approval); visible(decline); visible(stop)
+        let context = app.staticTexts["approvalRequestContext"]
+        visible(context)
+        XCTAssertEqual(context.label, "May I save the comparison in Studio?")
+        XCTAssertLessThanOrEqual(context.frame.maxY, min(approval.frame.minY, decline.frame.minY))
+        XCTAssertEqual(app.buttons.matching(identifier: "Allow once").count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "jumpToLatest").count, 1)
+        XCTAssertEqual(jump.label, "Jump to latest")
+        XCTAssertLessThanOrEqual(max(approval.frame.maxY, decline.frame.maxY), jump.frame.minY + 2)
+        XCTAssertEqual(jump.frame.midY, composer.frame.midY, accuracy: 8)
+        XCTAssertGreaterThan(jump.frame.minX, composer.frame.maxX)
+        XCTAssertGreaterThanOrEqual(jump.frame.minX, stop.frame.maxX)
+        let controls = [approval, decline, stop, jump]
+        for (index, button) in controls.enumerated() {
+            XCTAssertTrue(button.isEnabled)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 43.5)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 43.5)
+            XCTAssertTrue(app.frame.contains(button.frame))
+            for other in controls.dropFirst(index + 1) { XCTAssertFalse(button.frame.intersects(other.frame)) }
+        }
         jump.tap()
         visible(approval); gone(jump)
         XCTAssertEqual(try app.fixtureRequestCount("chat:mutations"), 0)
         menu.tap(); app.buttons["Chat only"].tap()
-        gone(files)
+        gone(divider)
     }
 
     @MainActor func testStreamingComparisonAndReopenedHistory() async throws {

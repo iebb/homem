@@ -75,7 +75,15 @@ struct RuntimeState {
     var history: [JSONValue] = []
     var runtime = RuntimeState()
     var pending: [JSONValue] = []
-    var connection = "Connecting"
+    var connection = "Connecting" {
+        didSet {
+            if connection != "Connected" {
+                runtime.needsSnapshot = true
+                approvalRunID = nil
+                socketGeneration &+= 1
+            }
+        }
+    }
     var error: String?
     private(set) var localSendRevision = 0
     private(set) var historyLoaded = false
@@ -94,6 +102,16 @@ struct RuntimeState {
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reliable: [String: JSONValue] = [:]
+    private struct ApprovalResponse {
+        let approval: JSONValue
+        let frame: JSONValue
+        var generation: Int
+        var acknowledged = false
+    }
+    private var socketGeneration = 0
+    private var approvalRunID: String?
+    private var approvalResponses: [String: ApprovalResponse] = [:]
+    private let approvalWriter: (@MainActor (JSONValue) async throws -> Void)?
     private var lifetime: UUID? = UUID()
     private var isStopped: Bool { lifetime == nil }
     private var recentRead: UUID?
@@ -128,8 +146,9 @@ struct RuntimeState {
     }
     var prefix: String { "/bots/\(botID.pathComponent)" }
     var sessionPath: String { prefix + "/sessions/\(sessionID.pathComponent)" }
-    init(api: APIClient, botID: String, sessionID: String) {
+    init(api: APIClient, botID: String, sessionID: String, approvalWriter: (@MainActor (JSONValue) async throws -> Void)? = nil) {
         self.api = api; self.botID = botID; self.sessionID = sessionID
+        self.approvalWriter = approvalWriter
         queue = ChatQueue(api: api, path: "/bots/\(botID.pathComponent)/sessions/\(sessionID.pathComponent)")
         draft = Keychain.read("draft|\(api.draftScope)|\(botID)|\(sessionID)") ?? queue.unconfirmedText ?? ""
     }
@@ -154,10 +173,12 @@ struct RuntimeState {
     func stop() {
         saveDraft(); queue.stop()
         recentRead = nil; earlierRead = nil
+        connection = "Connecting"
         lifetime = nil; receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil); socket = nil
     }
     func connect() {
-        receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil)
+        connection = "Connecting"
+        receiveTask?.cancel(); pingTask?.cancel(); socket?.cancel(with: .goingAway, reason: nil); socket = nil
         receiveTask = Task { [weak self] in
             guard let self else { return }
             var backoff: UInt64 = 1
@@ -166,27 +187,33 @@ struct RuntimeState {
                     self.connection = backoff == 1 ? "Connecting" : "Reconnecting"
                     if backoff > 1 { _ = try await self.api.call("/users/me") }
                     let ws = try await self.api.socket(self.prefix + "/web/ws")
+                    guard !Task.isCancelled, !self.isStopped else { ws.cancel(with: .goingAway, reason: nil); return }
                     self.socket = ws
                     try await self.write(["type": "runtime_subscribe", "session_id": .string(self.sessionID)])
-                    for item in self.reliable.values { try await self.write(item) }
+                    for item in self.reliable.values {
+                        guard !Task.isCancelled, self.socket === ws else { return }
+                        try await self.write(item)
+                    }
+                    guard !Task.isCancelled, self.socket === ws else { return }
                     self.connection = "Connected"; backoff = 1
                     self.pingTask?.cancel()
-                    self.pingTask = Task { [weak self, weak ws] in
+                    self.pingTask = Task { [weak ws] in
                         while !Task.isCancelled {
                             do { try await Task.sleep(for: .seconds(20)); try Task.checkCancellation() } catch { return }
-                            ws?.sendPing { error in if error != nil { Task { @MainActor in self?.socket?.cancel(with: .goingAway, reason: nil) } } }
+                            ws?.sendPing { [weak ws] error in if error != nil { ws?.cancel(with: .goingAway, reason: nil) } }
                         }
                     }
                     while !Task.isCancelled {
                         let frame = try await ws.receive()
+                        guard !Task.isCancelled, self.socket === ws else { return }
                         let data: Data
                         switch frame { case .data(let d): data = d; case .string(let s): data = Data(s.utf8); @unknown default: continue }
                         let event = try JSONDecoder().decode(JSONValue.self, from: data)
                         await self.handle(event)
                     }
                 } catch {
-                    self.pingTask?.cancel()
                     if Task.isCancelled || self.isStopped { return }
+                    self.pingTask?.cancel(); self.socket?.cancel(with: .goingAway, reason: nil); self.socket = nil
                     self.connection = "Reconnecting"
                     do { try await Task.sleep(nanoseconds: backoff * 1_000_000_000) } catch { return }
                     backoff = min(backoff * 2, 30)
@@ -336,6 +363,7 @@ struct RuntimeState {
         pending.removeAll { accepted.contains($0["turn_id"].string) }
     }
     func handle(_ event: JSONValue) async {
+        guard !isStopped, !api.signedOut, !Task.isCancelled else { return }
         let type = event["type"].string
         if !event["session_id"].string.isEmpty && event["session_id"].string != sessionID { return }
         if ["run_rejected", "error", "command_result", "command_error"].contains(type) {
@@ -345,10 +373,19 @@ struct RuntimeState {
             confirmMessage(event["invocation_id"].string, turnID: event["turn_id"])
             try? await write(["type": "runtime_subscribe", "session_id": .string(sessionID)])
         } else if ["error", "run_rejected", "command_error"].contains(type) {
+            let controlID = event.text("control_id", "invocation_id")
+            if let key = approvalResponses.first(where: { $0.value.frame["control_id"].string == controlID })?.key {
+                approvalResponses[key] = nil
+            }
             error = event["message"].string.nonEmpty ?? event["error"]["message"].string
             pending.removeAll { $0["turn_id"] == event["invocation_id"] }
         } else if type == "control_ack" {
-            reliable.removeValue(forKey: event["control_id"].string)
+            let controlID = event["control_id"].string
+            if let key = approvalResponses.first(where: { $0.value.frame["control_id"].string == controlID })?.key {
+                guard event["run_id"].isNull || event["run_id"] == approvalResponses[key]?.frame["run_id"] else { return }
+                if event["applied"].bool { approvalResponses[key]?.acknowledged = true }
+                else { approvalResponses[key] = nil }
+            } else if reliable.removeValue(forKey: controlID) == nil { return }
             if !event["applied"].bool { error = event["code"].string.nonEmpty ?? "The control could not be applied." }
         } else if type.hasPrefix("runtime_") {
             let wasActive = runtime.active
@@ -356,16 +393,90 @@ struct RuntimeState {
             let previousUsers = runtime.run["user_turns"]
             let previousRun = runtime.run["run_id"]
             runtime.apply(event)
-            if runtime.needsSnapshot { try? await write(["type": "runtime_subscribe", "session_id": .string(sessionID)]); return }
+            if runtime.needsSnapshot { approvalRunID = nil; try? await write(["type": "runtime_subscribe", "session_id": .string(sessionID)]); return }
+            if type == "runtime_snapshot" || event["delta"].object.keys.contains("current_run_view") {
+                approvalRunID = connection == "Connected" ? runtime.run["run_id"].string.nonEmpty : nil
+            }
+            reconcileApprovals()
             if type == "runtime_snapshot" || wasActive != runtime.active || previousRun != runtime.run["run_id"] || previousSteers != runtime.run["steer_turns"] || previousUsers != runtime.run["user_turns"] { queue.scheduleRefresh() }
             reconcilePending(with: runtime.run["user_turns"].array + [runtime.run["request_user_turn"]])
+            if type == "runtime_snapshot" {
+                let generation = socketGeneration
+                for response in approvalResponses.values where !response.acknowledged && response.generation != generation {
+                    guard !Task.isCancelled, generation == socketGeneration else { return }
+                    await writeApproval(response)
+                }
+            }
             // An idle subscription must not silently consume the reader's retry.
             if !runtime.active, wasActive || type == "runtime_snapshot", historyFailure == nil {
                 await loadHistory()
             }
         }
     }
+    private func currentApproval(_ approval: JSONValue) -> Bool {
+        guard !isStopped, !api.signedOut, connection == "Connected", socket?.state == .running || approvalWriter != nil,
+              !runtime.needsSnapshot, runtime.snapshotRevision != 0, runtime.active,
+              runtime.run["status"] != "aborting", runtime.run["status"] != "finishing",
+              let runID = approvalRunID, runtime.run["run_id"].string == runID,
+              approval["run_id"].isNull || approval["run_id"].string == runID,
+              approval["status"] == "pending", approval["can_approve"].bool,
+              let id = approval["approval_id"].string.nonEmpty else { return false }
+        if !approval["options"].isNull {
+            guard case .array(let choices) = approval["options"] else { return false }
+            let ids = Set(choices.compactMap { $0["id"].string.nonEmpty })
+            guard ids.count == choices.count else { return false }
+        }
+        let matches = runtime.messages.filter { $0["approval"]["approval_id"].string == id }
+        return matches.count == 1 && matches[0]["approval"] == approval
+    }
+    func canRespond(to approval: JSONValue) -> Bool {
+        currentApproval(approval) && approvalResponses[approval["approval_id"].string] == nil
+    }
+    func respond(to approval: JSONValue, decision: String, option: String = "") async {
+        guard !Task.isCancelled, canRespond(to: approval), ["approve", "reject"].contains(decision) else { return }
+        let options = approval["options"].array
+        if options.isEmpty {
+            guard option.isEmpty else { return }
+        } else {
+            let choices = options.filter { $0["id"].string == option }
+            guard !option.isEmpty, choices.count == 1,
+                  choices[0]["kind"].string.hasPrefix("reject") == (decision == "reject") else { return }
+        }
+        let frame: JSONValue = ["type": "tool_approval_response", "session_id": .string(sessionID),
+                                "run_id": runtime.run["run_id"], "control_id": .string(UUID().uuidString.lowercased()),
+                                "decision_id": approval["approval_id"], "decision": .string(decision), "option_id": .string(option)]
+        let response = ApprovalResponse(approval: approval, frame: frame, generation: socketGeneration)
+        approvalResponses[approval["approval_id"].string] = response
+        await writeApproval(response)
+    }
+    // Decisions are not in the generic reconnect outbox. Only replay the same
+    // control ID after a new snapshot confirms this exact pending permission.
+    private func writeApproval(_ response: ApprovalResponse) async {
+        let id = response.frame["decision_id"].string
+        guard currentApproval(response.approval), response.frame["run_id"] == runtime.run["run_id"],
+              approvalResponses[id]?.frame == response.frame, approvalResponses[id]?.acknowledged == false else { return }
+        let generation = socketGeneration
+        approvalResponses[id]?.generation = generation
+        do {
+            if let approvalWriter { try await approvalWriter(response.frame) }
+            else { try await write(response.frame) }
+        } catch {
+            guard generation == socketGeneration, approvalResponses[id]?.frame == response.frame,
+                  approvalResponses[id]?.acknowledged == false else { return }
+            approvalResponses[id] = nil
+            if !Task.isCancelled, currentApproval(response.approval) { self.error = error.localizedDescription }
+        }
+    }
+    private func reconcileApprovals() {
+        guard !approvalResponses.isEmpty else { return }
+        approvalResponses = approvalResponses.filter { id, response in
+            runtime.active && response.frame["run_id"] == runtime.run["run_id"] && runtime.messages.contains {
+                $0["approval"]["approval_id"].string == id && $0["approval"]["status"] == "pending"
+            }
+        }
+    }
     func control(_ type: String, extra: [String: JSONValue] = [:]) async {
+        guard type != "tool_approval_response" else { return }
         var value: JSONValue = ["type": .string(type), "session_id": .string(sessionID), "run_id": runtime.run["run_id"], "control_id": .string(UUID().uuidString.lowercased())]
         for (k, v) in extra { value[k] = v }
         do { try await reliableSend(value) } catch { self.error = error.localizedDescription }
@@ -452,7 +563,10 @@ struct ConversationRunState {
     private var sequence: Double = 0
     private var hasSnapshot = false
     private var needsSnapshot = false
-    private(set) var active = false
+    private var status = ""
+    var active: Bool { RuntimeState.isActive(status) }
+    // A decision keeps a run active, but the agent is no longer working.
+    var working: Bool { active && status != "waiting_decision" && !needsSnapshot }
 
     /// Returns true once when a lost frame requires a fresh subscription snapshot.
     mutating func apply(_ event: JSONValue) -> Bool {
@@ -461,7 +575,7 @@ struct ConversationRunState {
             let snapshot = event["snapshot"]
             epoch = snapshot["epoch"].string.nonEmpty ?? event["epoch"].string
             sequence = snapshot["seq"].isNull ? event["seq"].number : snapshot["seq"].number
-            active = RuntimeState.isActive(snapshot["current_run_view"]["status"].string)
+            status = snapshot["current_run_view"]["status"].string
             hasSnapshot = true; needsSnapshot = false
             return false
         }
@@ -475,10 +589,10 @@ struct ConversationRunState {
         sequence = next
         let delta = event["delta"]
         if delta.object.keys.contains("current_run_view") {
-            active = RuntimeState.isActive(delta["current_run_view"]["status"].string)
+            status = delta["current_run_view"]["status"].string
         }
         if delta["run"].object.keys.contains("status") {
-            active = RuntimeState.isActive(delta["run"]["status"].string)
+            status = delta["run"]["status"].string
         }
         return false
     }
@@ -527,8 +641,8 @@ struct ConversationRunState {
                         var state = states[id] ?? ConversationRunState()
                         let refresh = state.apply(event)
                         states[id] = state
-                        if state.active != running.contains(id) {
-                            if state.active { running.insert(id) } else { running.remove(id) }
+                        if state.working != running.contains(id) {
+                            if state.working { running.insert(id) } else { running.remove(id) }
                         }
                         if event["type"] == "runtime_snapshot" { backoff = 1 }
                         if refresh { try await subscribe(id, on: socket) }

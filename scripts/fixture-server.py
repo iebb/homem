@@ -7,7 +7,7 @@ import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import ui_fixture
 
 TOKEN = "homem-local-fixture-token"
@@ -45,11 +45,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(("/ui/", "/ui-api/", "/api/v1/")):
             if path.endswith("/web/ws"):
                 return self.websocket()
+            replay = ui_fixture.MEMOH
+            delayed = (replay and replay.scenario == 'memoh-switch' and path == '/ui-api/bots/atlas/sessions'
+                       and parse_qs(urlparse(self.path).query).get('cursor') == ['kyoto-older'])
             value, status = ui_fixture.response(self.path, "GET", authorization=self.headers.get("Authorization", ""))
             try:
                 return self.send_json(value, status)
             except ConnectionError:
                 self.close_connection = True  # Account changes cancel outstanding reads.
+                return
+            finally:
+                if delayed and status == 200:
+                    with ui_fixture.LOCK:
+                        if replay is ui_fixture.MEMOH:
+                            ui_fixture.count('page:released')
         if path == "/health":
             return self.send_json({"fixture": "homem"})
         if path == "/avatars/cdn.png":

@@ -506,6 +506,26 @@ struct ChatContent: View {
     @State private var chatGutter = Theme.gutter
     @State private var reading = TranscriptPosition()
     @State private var compactTranscript = false
+    @ScaledMetric(relativeTo: .body) private var decisionSpace: CGFloat = 130
+    @State private var paneHeight: CGFloat = 0
+    private var compactJump: Bool { compactTranscript || dockedApproval != nil }
+    // Only move a choice out of the transcript if its full request can travel
+    // with it. Never guess which text belongs to one of several tool calls.
+    private var dockedApproval: (request: JSONValue, question: String)? {
+        guard !reading.following, model.connection == "Connected", !model.runtime.needsSnapshot,
+              model.runtime.run["status"] == "waiting_decision" else { return nil }
+        let ancillary = (!attachments.isEmpty || voice.recording ? 68 : 0) + (!model.queue.items.isEmpty ? 84 : 0)
+        guard paneHeight >= 166 + decisionSpace * 1.5 + CGFloat(ancillary) else { return nil }
+        let messages = model.runtime.messages
+        guard messages.count == 2, messages[0]["type"] == "text", messages[1]["type"] == "tool" else { return nil }
+        let question = messages[0]["content"].string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let approval = messages[1]["approval"]
+        guard !question.isEmpty, question.count <= 65, !question.contains(where: \.isNewline),
+              question.last == "?" || question.last == "？", approval["status"] == "pending",
+              approval["can_approve"].bool, approval["options"].array.isEmpty,
+              !approval["approval_id"].string.isEmpty else { return nil }
+        return (approval, question)
+    }
     private var presentedCanvas: some View {
         #if os(visionOS)
         transcript
@@ -545,8 +565,9 @@ struct ChatContent: View {
             ChatActivityHeader(model: model, agentName: destination.botName)
                 .padding(.horizontal, chatGutter).frame(maxWidth: 840)
             TranscriptReader(model: model, spacing: 20, gutter: chatGutter, maxWidth: 840,
-                             position: $reading, compact: compactTranscript) { turn in
+                             position: $reading, compact: compactJump) { turn in
                 TurnView(turn: turn, agentName: destination.botName, model: model)
+                    .environment(\.dockedApprovalID, dockedApproval?.request["approval_id"].string)
                     .contextMenu { turnActions(turn) }
             }
             composer
@@ -559,6 +580,7 @@ struct ChatContent: View {
         .onGeometryChange(for: Bool.self) {
             $0.size.height < 460 || ($0.size.width < 380 && $0.size.height < 600)
         } action: { compactTranscript = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { paneHeight = $0 }
     }
 
     @ViewBuilder private func turnActions(_ turn: JSONValue) -> some View {
@@ -598,14 +620,22 @@ struct ChatContent: View {
                 if voice.recording { recordingControls }
                 if let error = voice.error { Text(error).font(.footnote).foregroundStyle(.red) }
                 if !attachments.isEmpty { attachmentStrip }
-                composerField
+                if let decision = dockedApproval {
+                    Divider()
+                    ApprovalView(approval: decision.request, model: model, question: decision.question)
+                        .id(decision.request["approval_id"].string)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 2)
+                }
+                HStack(spacing: 8) {
+                    composerField
+                    if compactJump && reading.showsJump {
+                        TranscriptJumpButton(position: $reading, compact: true).layoutPriority(1)
+                    }
+                }
             }
             HStack(spacing: 6) {
                 modelMenu
                 Spacer(minLength: 0)
-                if compactTranscript && reading.showsJump {
-                    TranscriptJumpButton(position: $reading, compact: true)
-                }
                 if composerFocused {
                     Button { composerFocused = false } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
@@ -634,7 +664,7 @@ struct ChatContent: View {
             }
             .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Add attachment".localized)
             TextField(AppLocalization.format("Message %@…", destination.botName), text: $model.draft, axis: .vertical)
-                .font(.body).lineLimit(1...7).padding(.vertical, 8).frame(minHeight: Theme.controlSize)
+                .font(.body).lineLimit(1...(compactJump ? 2 : 7)).padding(.vertical, 8).frame(minHeight: Theme.controlSize)
                 .focused($composerFocused).accessibilityIdentifier("messageComposer")
             if model.active {
                 Menu {
@@ -915,35 +945,73 @@ struct MarkdownContent: View {
     }
 }
 
+private struct DockedApprovalID: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+private extension EnvironmentValues {
+    var dockedApprovalID: String? {
+        get { self[DockedApprovalID.self] }
+        set { self[DockedApprovalID.self] = newValue }
+    }
+}
+
 struct ApprovalView: View {
     let approval: JSONValue
     let model: ChatModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    var question: String? = nil
+    @Environment(\.dockedApprovalID) private var dockedID
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 2) {
             Label("Permission requested".localized, systemImage: "hand.raised").font(.subheadline.weight(.semibold))
-            if approval["can_approve"].bool {
-                if approval["options"].array.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        HStack { decisions }
-                        VStack(alignment: .leading) { decisions }
-                    }
-                } else {
-                    ForEach(approval["options"].array, id: \.self) { option in
-                        Button(option["name"].string.nonEmpty ?? option["id"].string) {
-                            respond(option["kind"].string.hasPrefix("reject") ? "reject" : "approve", option: option["id"].string)
-                        }.buttonStyle(.bordered)
+            if let question {
+                Text(verbatim: question).font(.footnote).foregroundStyle(.primary)
+                    .accessibilityIdentifier("approvalRequestContext")
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+    var body: some View {
+        content.disabled(approval["can_approve"].bool && !model.canRespond(to: approval))
+    }
+    @ViewBuilder private var content: some View {
+        if dockedID == nil || approval["approval_id"].string != dockedID {
+            if approval["can_approve"].bool && approval["options"].array.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { title; Spacer(minLength: 0); decisions }
+                    VStack(alignment: .leading, spacing: 8) {
+                        title
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { decisions }
+                            VStack(alignment: .leading, spacing: 8) { decisions }
+                        }
                     }
                 }
             } else {
-                Text("A workspace manager must approve this action.".localized).font(.footnote).foregroundStyle(Color.replySecondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    title
+                    if approval["can_approve"].bool {
+                        ForEach(approval["options"].array, id: \.self) { option in
+                            Button(option["name"].string.nonEmpty ?? option["id"].string) {
+                                respond(option["kind"].string.hasPrefix("reject") ? "reject" : "approve", option: option["id"].string)
+                            }.buttonStyle(.bordered)
+                        }
+                    } else {
+                        Text("A workspace manager must approve this action.".localized).font(.footnote).foregroundStyle(Color.replySecondary)
+                    }
+                }.controlSize(.large)
             }
-        }.controlSize(.large)
+        }
     }
     @ViewBuilder private var decisions: some View {
-        Button("Allow once".localized) { respond("approve") }.buttonStyle(.borderedProminent)
-        Button("Decline".localized, role: .destructive) { respond("reject") }.buttonStyle(.bordered)
+        Button { respond("approve") } label: { decisionLabel("Allow once") }.buttonStyle(.borderedProminent)
+        Button(role: .destructive) { respond("reject") } label: { decisionLabel("Decline") }.buttonStyle(.bordered)
     }
-    func respond(_ decision: String, option: String = "") { Task { await model.control("tool_approval_response", extra: ["decision_id": approval["approval_id"], "decision": .string(decision), "option_id": .string(option)]) } }
+    private func decisionLabel(_ key: String) -> some View {
+        Text(key.localized).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: Theme.controlSize - 12).contentShape(Rectangle())
+    }
+    func respond(_ decision: String, option: String = "") {
+        Task { await model.respond(to: approval, decision: decision, option: option) }
+    }
 }
 
 struct UserInputView: View {

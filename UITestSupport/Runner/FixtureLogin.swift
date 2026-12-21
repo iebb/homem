@@ -20,13 +20,18 @@ extension XCUIApplication {
         launchArguments.removeAll { $0 == "--ui-onboarding" }
     }
     @MainActor func signInToFixture(username fixtureUsername: String = "fixture", useAccessToken: Bool = false) {
-        let custom = descendants(matching: .any).matching(identifier: "customServerSignIn").firstMatch
-        XCTAssertTrue(custom.waitForExistence(timeout: 20))
-        if !custom.isHittable { swipeUp() }
-        custom.tap()
+        let form = scrollViews.firstMatch
+        func reveal(_ element: XCUIElement) {
+            XCTAssertTrue(element.waitForExistence(timeout: 15))
+            for _ in 0..<4 where !element.isHittable {
+                if form.exists { form.swipeUp() } else { swipeUp() }
+            }
+            XCTAssertTrue(element.isHittable)
+        }
+        let custom = descendants(matching: .any).matching(NSPredicate(format: "identifier == 'customServerSignIn' OR label == 'Use another server'")).firstMatch
+        reveal(custom); custom.tap()
         let address = textFields["serverAddress"]
-        XCTAssertTrue(address.waitForExistence(timeout: 10))
-        address.tap()
+        reveal(address); address.tap()
         let url = "http://127.0.0.1:18765/ui-api"
         let current = address.value as? String ?? ""
         if current != url {
@@ -41,10 +46,9 @@ extension XCUIApplication {
         }
         if useAccessToken {
             let method = buttons["serverLoginMethod"]
-            if !method.isHittable { swipeUp() }
-            method.tap()
+            reveal(method); method.tap()
             let token = secureTextFields["serverToken"]
-            XCTAssertTrue(token.waitForExistence(timeout: 5))
+            reveal(token)
             token.tap(); token.typeText(fixtureUsername == "fixture-two" ? "homem-local-fixture-second-token" : "homem-local-fixture-token")
         } else {
             let username = textFields["serverUsername"]
@@ -55,8 +59,7 @@ extension XCUIApplication {
             password.tap(); password.typeText("fixture-password")
         }
         let connect = buttons["connectServer"]
-        if !connect.isHittable { swipeUp() }
-        connect.tap()
+        reveal(connect); connect.tap()
         XCTAssertTrue(buttons["workspacePicker"].waitForExistence(timeout: 20))
     }
     func resetFixture(scenario: String = "") {

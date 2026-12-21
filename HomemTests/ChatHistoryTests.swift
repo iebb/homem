@@ -4,10 +4,10 @@ import XCTest
 @MainActor final class ChatHistoryTests: XCTestCase {
     override func tearDown() { StubURLProtocol.handler = nil; super.tearDown() }
 
-    private func model() -> ChatModel {
+    private func model(approvalWriter: (@MainActor (JSONValue) async throws -> Void)? = nil) -> ChatModel {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
-        return ChatModel(api: APIClient(baseURL: URL(string: "https://history.invalid/api")!, session: URLSession(configuration: config)), botID: "bot", sessionID: "session")
+        return ChatModel(api: APIClient(baseURL: URL(string: "https://history.invalid/api")!, session: URLSession(configuration: config)), botID: "bot", sessionID: "session", approvalWriter: approvalWriter)
     }
     private func turn(_ id: Int, text: String = "Original") -> JSONValue {
         ["id": .number(Double(id)), "turn_id": .string("turn-\(id)"), "role": "user", "turn_position": .number(Double(id)), "text": .string(text)]
@@ -78,6 +78,18 @@ import XCTest
         XCTAssertEqual(requests[0].url, requests[1].url)
         XCTAssertEqual(requests[2].url, requests[3].url)
     }
+    func testWaitingOrLostSubscriptionDoesNotClaimWorkingInSidebar() {
+        var state = ConversationRunState()
+        _ = state.apply(["type": "runtime_snapshot", "snapshot": ["epoch": "one", "seq": 1, "current_run_view": ["status": "running"]]])
+        XCTAssertTrue(state.working)
+        _ = state.apply(["type": "runtime_delta", "epoch": "one", "seq": 2, "delta": ["run": ["status": "waiting_decision"]]])
+        XCTAssertTrue(state.active)
+        XCTAssertFalse(state.working)
+        _ = state.apply(["type": "runtime_delta", "epoch": "one", "seq": 3, "delta": ["current_run_view": ["status": "running"]]])
+        XCTAssertTrue(state.working)
+        _ = state.apply(["type": "runtime_dropped"])
+        XCTAssertFalse(state.working)
+    }
     func testActionableStatusNeedsLivePermissionAndARealDecision() {
         let chat = model()
         chat.connection = "Connected"
@@ -98,6 +110,113 @@ import XCTest
         chat.connection = "Connected"
         chat.runtime.needsSnapshot = true
         XCTAssertNil(chat.activityLabel)
+    }
+    private var permission: JSONValue { ["approval_id": "permission", "status": "pending", "can_approve": true] }
+    private func snapshot(_ approval: JSONValue, run: String = "run") -> JSONValue {
+        ["type": "runtime_snapshot", "session_id": "session", "snapshot": ["epoch": "epoch", "seq": 1,
+         "current_run_view": ["run_id": .string(run), "status": "waiting_decision", "messages": [["approval": approval]]]]]
+    }
+    func testApprovalNeedsFreshSnapshotCurrentPermissionAndValidOption() async {
+        var frames: [JSONValue] = []
+        let chat = model { frames.append($0) }
+        defer { chat.queue.stop() }
+        var request = permission
+        request["options"] = [["id": "no", "kind": "reject_once"]]
+        chat.connection = "Connected"
+        chat.runtime.run = snapshot(request)["snapshot"]["current_run_view"]
+        XCTAssertFalse(chat.canRespond(to: request))
+        await chat.handle(snapshot(request))
+        XCTAssertTrue(chat.canRespond(to: request))
+        XCTAssertFalse(chat.canRespond(to: permission))
+        await chat.respond(to: request, decision: "approve", option: "no")
+        await chat.respond(to: request, decision: "reject", option: "other")
+        await chat.respond(to: request, decision: "approve")
+        XCTAssertTrue(frames.isEmpty)
+        await chat.respond(to: request, decision: "reject", option: "no")
+        XCTAssertEqual(frames.first?["option_id"], "no")
+        XCTAssertEqual(frames.first?["run_id"], "run")
+        chat.connection = "Reconnecting"
+        chat.connection = "Connected"
+        XCTAssertFalse(chat.canRespond(to: request))
+        await chat.handle(snapshot(request, run: "new"))
+        XCTAssertEqual(frames.count, 1)
+        var forbidden = request
+        forbidden["can_approve"] = false
+        await chat.handle(snapshot(forbidden))
+        XCTAssertFalse(chat.canRespond(to: forbidden))
+        XCTAssertFalse(chat.canRespond(to: request))
+        chat.stop()
+        XCTAssertTrue(chat.runtime.needsSnapshot)
+    }
+    func testReconnectTapIsNeverEnqueuedAndDoubleTapWritesOnlyOnce() async {
+        var frames: [JSONValue] = []
+        let chat = model { frames.append($0) }
+        defer { chat.queue.stop() }
+        chat.connection = "Connected"
+        await chat.handle(snapshot(permission))
+        XCTAssertTrue(chat.canRespond(to: permission))
+        chat.connection = "Reconnecting"
+        await chat.respond(to: permission, decision: "approve")
+        chat.connection = "Connected"
+        await chat.respond(to: permission, decision: "approve") // no fresh snapshot yet
+        await chat.handle(snapshot(permission))
+        XCTAssertTrue(frames.isEmpty)
+        XCTAssertTrue(chat.canRespond(to: permission))
+        await chat.respond(to: permission, decision: "reject")
+        await chat.respond(to: permission, decision: "reject")
+        await chat.respond(to: permission, decision: "approve")
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames.first?["type"], "tool_approval_response")
+        XCTAssertEqual(frames.first?["decision"], "reject")
+    }
+    func testApprovalLocksBothActionsAndReplaysOnlyAfterMatchingSnapshot() async throws {
+        var frames: [JSONValue] = []
+        let chat = model { frames.append($0) }
+        defer { chat.queue.stop() }
+        chat.connection = "Connected"
+        await chat.handle(snapshot(permission))
+        await chat.respond(to: permission, decision: "approve")
+        await chat.respond(to: permission, decision: "reject")
+        XCTAssertFalse(chat.canRespond(to: permission))
+        let first = try XCTUnwrap(frames.first)
+        chat.connection = "Reconnecting"
+        chat.connection = "Connected"
+        XCTAssertEqual(frames.count, 1)
+        await chat.handle(snapshot(permission))
+        await chat.handle(snapshot(permission))
+        XCTAssertEqual(frames, [first, first])
+        await chat.handle(["type": "control_ack", "control_id": first["control_id"], "applied": false, "code": "rejected"])
+        XCTAssertTrue(chat.canRespond(to: permission))
+        await chat.respond(to: permission, decision: "reject")
+        let retry = try XCTUnwrap(frames.last)
+        XCTAssertNotEqual(retry["control_id"], first["control_id"])
+        await chat.handle(["type": "control_ack", "control_id": retry["control_id"], "applied": true])
+        chat.connection = "Reconnecting"
+        chat.connection = "Connected"
+        await chat.handle(snapshot(permission))
+        XCTAssertFalse(chat.canRespond(to: permission))
+        XCTAssertEqual(frames.count, 3)
+        var resolved = permission
+        resolved["status"] = "rejected"
+        await chat.handle(snapshot(resolved))
+        XCTAssertFalse(chat.canRespond(to: permission))
+    }
+    func testFailedApprovalUnlocksButStaleErrorAfterStopDoesNotSurface() async {
+        let chat = model { _ in throw URLError(.cannotConnectToHost) }
+        chat.connection = "Connected"
+        await chat.handle(snapshot(permission))
+        await chat.respond(to: permission, decision: "approve")
+        XCTAssertTrue(chat.canRespond(to: permission))
+        XCTAssertNotNil(chat.error)
+        chat.queue.stop()
+        var disconnect: (() -> Void)?
+        let stopped = model { _ in disconnect?(); throw URLError(.cancelled) }
+        disconnect = { [weak stopped] in stopped?.stop() }
+        stopped.connection = "Connected"
+        await stopped.handle(snapshot(permission))
+        await stopped.respond(to: permission, decision: "approve")
+        XCTAssertFalse(stopped.canRespond(to: permission))
+        XCTAssertNil(stopped.error)
     }
     func testOnlySuccessfulEmptyListCountsAsLoaded() async {
         let chat = model()

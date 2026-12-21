@@ -319,7 +319,6 @@ def response(path, method, body=None, authorization=''):
         with LOCK:
             if MEMOH is not replay:
                 return {}, 409
-            count('page:released')
     with LOCK:
         if path=='/ui/reset': reset(body.get('scenario','')); return {},200
         if path=='/ui/counts': return dict(COUNTS),200
@@ -360,6 +359,8 @@ def response(path, method, body=None, authorization=''):
         if path.endswith('/queue'): return {'steer':[],'follow_up':[],'steer_supported':True},200
         if path.endswith('/container/fs/list'):
             if account=='second': return {'entries':[{'name':'SECOND.md','path':'/data/SECOND.md','isDir':False,'size':100}]},200
+            if SCENARIO == 'memoh-split':
+                return {'entries':[{'name':'Studio notes.md','path':'/data/Studio notes.md','isDir':False,'size':840}]},200
             if SCENARIO == 'screenshots':
                 return {'entries':[
                     {'name':'Weekly plan.md','path':'/data/Weekly plan.md','isDir':False,'size':1840},
