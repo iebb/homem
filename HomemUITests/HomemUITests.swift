@@ -288,6 +288,17 @@ final class HomemUITests: XCTestCase {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", category.rawValue]
         }
         app.launchFixture(scenario: scenario, useAccessToken: true)
+        // If a post-login interaction fails, keep the synthetic app viewport,
+        // never the sign-in form or XCTest diagnostic attachments.
+        addTeardownBlock { [weak self] in
+            await MainActor.run {
+                guard let self, let run = self.testRun, run.failureCount > 0,
+                      app.state == .runningForeground, !app.secureTextFields.firstMatch.exists,
+                      !app.textFields["serverAddress"].exists else { return }
+                let caseName = self.name.components(separatedBy: "testMemoh").last ?? "UI"
+                self.capture(app, "Memoh-Checkpoint-" + String(caseName.prefix(24)))
+            }
+        }
         return app
     }
 
@@ -334,11 +345,16 @@ final class HomemUITests: XCTestCase {
         let dates = app.buttons["conversation_welcome"]
         visible(dates)
         visible(app.buttons["conversation_budget"])
+        let candidate = app.descendants(matching: .any).matching(identifier: "chatTitleSearch").firstMatch.exists
         capture(app, "Memoh-Baseline-01-Chats")
         dates.tap()
         visible(app.textFields["messageComposer"])
         visible(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Leave the afternoon free")).firstMatch)
         capture(app, "Memoh-Baseline-02-Conversation")
+        if candidate {
+            visible(app.staticTexts["chatReadingTitle"])
+            XCTAssertEqual(app.staticTexts["chatReadingTitle"].label, "Kyoto · travel dates")
+        }
     }
 
     @MainActor func testMemohFind() throws {
@@ -352,6 +368,13 @@ final class HomemUITests: XCTestCase {
         let query = "  GaRDeN  "
         visible(dates)
         visible(search)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let heading = app.staticTexts["chatsHeading"]
+            visible(heading)
+            XCTAssertEqual(heading.label, "Chats")
+            XCTAssertLessThan(heading.frame.maxY, search.frame.minY)
+        }
+        capture(app, "Memoh-Find-00-Chats")
         search.tap(); search.typeText("  ")
         XCTAssertTrue(dates.isHittable, "Whitespace alone should still browse the current page")
         search.typeText("GaRDeN "); search.typeText(" "); search.typeText("\n")
@@ -380,6 +403,9 @@ final class HomemUITests: XCTestCase {
             capture(app, "Memoh-Find-03-Sidebar")
         } else {
             capture(app, "Memoh-Find-03-ShortChat")
+            let heading = app.staticTexts["chatReadingTitle"]
+            visible(heading)
+            XCTAssertEqual(heading.label, "Kyoto · garden shortlist")
             let back = app.buttons["backToConversations"]
             if back.exists { back.tap() } else { app.navigationBars.buttons["Chats"].firstMatch.tap() }
         }

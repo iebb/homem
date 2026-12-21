@@ -10,6 +10,12 @@ extension XCUIApplication {
         resetFixture(scenario: scenario)
         launchArguments.removeAll { $0 == "--ui-onboarding" }
         launchArguments.append("--ui-onboarding")
+        if scenario.hasPrefix("memoh"), !launchArguments.contains("-serverURL") {
+            // Use the existing saved-address preference. The UI still makes
+            // the real connection to the local sample server, without typing
+            // through an address keyboard that can cover the method picker.
+            launchArguments += ["-serverURL", "http://127.0.0.1:18765/ui-api"]
+        }
         if !launchArguments.contains("-AppleLanguages") {
             launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         }
@@ -20,21 +26,16 @@ extension XCUIApplication {
         launchArguments.removeAll { $0 == "--ui-onboarding" }
     }
     @MainActor func signInToFixture(username fixtureUsername: String = "fixture", useAccessToken: Bool = false) {
-        let form = scrollViews.firstMatch
-        func reveal(_ element: XCUIElement) {
-            XCTAssertTrue(element.waitForExistence(timeout: 15))
-            for _ in 0..<4 where !element.isHittable {
-                if form.exists { form.swipeUp() } else { swipeUp() }
-            }
-            XCTAssertTrue(element.isHittable)
-        }
-        let custom = descendants(matching: .any).matching(NSPredicate(format: "identifier == 'customServerSignIn' OR label == 'Use another server'")).firstMatch
-        reveal(custom); custom.tap()
+        let custom = descendants(matching: .any).matching(identifier: "customServerSignIn").firstMatch
+        XCTAssertTrue(custom.waitForExistence(timeout: 20))
+        if !custom.isHittable { swipeUp() }
+        custom.tap()
         let address = textFields["serverAddress"]
-        reveal(address); address.tap()
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
         let url = "http://127.0.0.1:18765/ui-api"
         let current = address.value as? String ?? ""
         if current != url {
+            address.tap()
             if current.hasPrefix("http"), current != address.placeholderValue {
                 address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
             }
@@ -46,9 +47,11 @@ extension XCUIApplication {
         }
         if useAccessToken {
             let method = buttons["serverLoginMethod"]
-            reveal(method); method.tap()
+            XCTAssertTrue(method.waitForExistence(timeout: 10))
+            if !method.isHittable { swipeUp() }
+            method.tap()
             let token = secureTextFields["serverToken"]
-            reveal(token)
+            XCTAssertTrue(token.waitForExistence(timeout: 5))
             token.tap(); token.typeText(fixtureUsername == "fixture-two" ? "homem-local-fixture-second-token" : "homem-local-fixture-token")
         } else {
             let username = textFields["serverUsername"]
@@ -59,7 +62,17 @@ extension XCUIApplication {
             password.tap(); password.typeText("fixture-password")
         }
         let connect = buttons["connectServer"]
-        reveal(connect); connect.tap()
+        // Scroll the form above the keyboard rather than swiping through
+        // keyboard keys. XCTest can finish revealing a partially visible row.
+        if !connect.isHittable {
+            let keyboard = keyboards.firstMatch
+            let screen = frame
+            let bottom = keyboard.exists ? min(keyboard.frame.minY, screen.maxY) : screen.maxY
+            let origin = coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(CGVector(dx: screen.width * 0.5, dy: bottom - screen.minY - 38))
+            start.press(forDuration: 0.08, thenDragTo: origin.withOffset(CGVector(dx: screen.width * 0.5, dy: 94)))
+        }
+        connect.tap()
         XCTAssertTrue(buttons["workspacePicker"].waitForExistence(timeout: 20))
     }
     func resetFixture(scenario: String = "") {

@@ -334,6 +334,19 @@ struct AgentPickerMenu: View {
 }
 
 
+extension AppStore {
+    // Custom servers may supply no workspace. Match the account avatar and
+    // the name in the switcher; retain the host to disambiguate duplicates.
+    var pickerIdentity: String {
+        guard workspace == .null, api?.isOfficial == false,
+              let account = savedAccounts.first(where: { $0.id == activeAccountID }), !account.name.isEmpty else { return workspaceName }
+        if savedAccounts.contains(where: { $0.id != account.id && $0.name == account.name && $0.host != account.host }) {
+            return account.name + " · " + account.host
+        }
+        return account.name
+    }
+}
+
 struct WorkspacePickerMenu: View {
     var showsName = false
     @Environment(AppStore.self) private var store
@@ -349,7 +362,7 @@ struct WorkspacePickerMenu: View {
             #if targetEnvironment(macCatalyst)
             Label("Workspace".localized, systemImage: "person.crop.circle").labelStyle(.iconOnly)
             #else
-            AvatarToolbarLabel(name: showsName ? store.workspaceName : nil) { size in
+            AvatarToolbarLabel(name: showsName ? store.pickerIdentity : nil) { size in
                 if busy { ProgressView().frame(width: size, height: size) }
                 else if store.workspace != .null {
                     AgentAvatar(name: store.workspaceName, avatarURL: store.workspace.avatarURL, size: size)
@@ -360,7 +373,7 @@ struct WorkspacePickerMenu: View {
             #endif
         }
         .buttonStyle(.plain).spatialHoverEffect()
-        .accessibilityLabel("Workspace".localized).accessibilityValue(store.workspaceName)
+        .accessibilityLabel("Workspace".localized).accessibilityValue(store.pickerIdentity)
         .accessibilityIdentifier("workspacePicker")
         .disabled(busy)
         .popover(isPresented: $presented, attachmentAnchor: .rect(.bounds)) {

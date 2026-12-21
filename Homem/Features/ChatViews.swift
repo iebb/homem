@@ -35,7 +35,7 @@ struct ConversationsView: View {
     private var showsToolbarNames: Bool {
         guard !usesSidebar, !typeSize.isAccessibilitySize, !needsCompactBackControl else { return false }
         let font = UIFont.preferredFont(forTextStyle: .subheadline)
-        let names = [store.workspaceName, agentName].reduce(CGFloat.zero) {
+        let names = [store.pickerIdentity, agentName].reduce(CGFloat.zero) {
             $0 + ($1 as NSString).size(withAttributes: [.font: font]).width
         }
         // Reserve the two identities, their chevrons, compose and native toolbar margins.
@@ -163,7 +163,41 @@ struct ConversationsView: View {
                 }
         }
     }
+    private var drawsChatsTitle: Bool {
+        #if os(visionOS)
+        false
+        #else
+        !usesSidebar && macSection == nil
+        #endif
+    }
     private var conversationList: some View {
+        // Keep the heading and search together, outside the list's scrolling
+        // edge. A pinned top inset can be masked by a collapsing large title.
+        VStack(spacing: 0) {
+            directoryHeader
+            directoryRows
+        }
+        .background(Theme.canvas)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
+        #if !os(visionOS)
+        .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+        #endif
+        .navigationTitle(drawsChatsTitle ? "" : (macSection == nil ? "Chats".localized : "Homem"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                WorkspacePickerMenu(showsName: showsToolbarNames)
+            }.adaptiveAvatarPlacement()
+            if !usesSidebar {
+                ToolbarItem(placement: .topBarLeading) {
+                    AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }),
+                                    showsName: showsToolbarNames)
+                }.adaptiveAvatarPlacement()
+            }
+            ToolbarItem(placement: .topBarTrailing) { composeButton }
+        }
+    }
+    private var directoryRows: some View {
         List(selection: conversationSelection) {
             #if targetEnvironment(macCatalyst)
             if let macSection {
@@ -207,25 +241,6 @@ struct ConversationsView: View {
         .modifier(ConversationListStyle(isSidebar: usesSidebar))
         .scrollContentBackground(.hidden).background(Theme.canvas)
         .dismissKeyboardOnScroll()
-        .safeAreaInset(edge: .top, spacing: 0) { directoryHeader }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
-        #if !os(visionOS)
-        .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
-        #endif
-        .navigationTitle(macSection == nil ? "Chats".localized : "Homem")
-        .navigationBarTitleDisplayMode(usesSidebar ? .inline : .large)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                WorkspacePickerMenu(showsName: showsToolbarNames)
-            }.adaptiveAvatarPlacement()
-            if !usesSidebar {
-                ToolbarItem(placement: .topBarLeading) {
-                    AgentPickerMenu(selection: Binding(get: { store.selectedBot?.id ?? "" }, set: { store.selectedBotID = $0 }),
-                                    showsName: showsToolbarNames)
-                }.adaptiveAvatarPlacement()
-            }
-            ToolbarItem(placement: .topBarTrailing) { composeButton }
-        }
         .refreshable {
             let original = scope
             await store.reload()
@@ -260,9 +275,13 @@ struct ConversationsView: View {
 
     private var directoryHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if drawsChatsTitle {
+                Text("Chats".localized).font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader).accessibilityIdentifier("chatsHeading")
+            }
             if !showsToolbarNames {
-                (Text(store.workspaceName).foregroundColor(.secondary) + Text(" · ").foregroundColor(.secondary)
-                    + Text(agentName).fontWeight(.semibold))
+                (Text(verbatim: store.pickerIdentity).foregroundColor(.replySecondary) + Text(" · ").foregroundColor(.replySecondary)
+                    + Text(verbatim: agentName).fontWeight(.semibold))
                     .font(.subheadline).fixedSize(horizontal: false, vertical: true)
                     .accessibilityHidden(true) // Each picker already speaks its current value.
             }
@@ -377,11 +396,19 @@ private struct AgentChatWorkspace: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.homeChatVisible) private var homeChatVisible
     @Environment(\.homeSectionTitle) private var homeSectionTitle
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private var useReadingTitle: Bool {
+        #if os(visionOS) || targetEnvironment(macCatalyst)
+        false
+        #else
+        sizeClass == .compact && workspace.snapshot.panes.isEmpty
+        #endif
+    }
     private var route: ChatDestination { workspace.snapshot.conversation ?? destination }
     var body: some View {
         content
         .background { Theme.canvas.ignoresSafeArea(.container, edges: .bottom) }
-        .navigationTitle(homeChatVisible ? route.title : homeSectionTitle).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(homeChatVisible ? (useReadingTitle ? "" : route.title) : homeSectionTitle).navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Theme.canvas, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
         #if !os(visionOS)
         .toolbar(workspace.snapshot.panes.isEmpty ? .visible : .hidden, for: .tabBar)
@@ -435,7 +462,7 @@ private struct AgentChatWorkspace: View {
     }
     private var chat: some View {
         let currentRoute = route
-        return ChatContent(model: ChatModel(api: api, botID: currentRoute.botID, sessionID: currentRoute.sessionID), destination: currentRoute, allowsWorkspace: false,
+        return ChatContent(model: ChatModel(api: api, botID: currentRoute.botID, sessionID: currentRoute.sessionID), destination: currentRoute, allowsWorkspace: false, showsReadingTitle: useReadingTitle,
                            onFirstMessageQueued: {
                                if workspace.snapshot.conversation?.sessionID == currentRoute.sessionID { workspace.snapshot.conversation?.firstMessage = nil }
                                onFirstMessageQueued?()
@@ -493,6 +520,7 @@ struct ChatContent: View {
     @State var model: ChatModel
     let destination: ChatDestination
     var allowsWorkspace = true
+    var showsReadingTitle = false
     var onFirstMessageQueued: (() -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
     @State private var attachments: [JSONValue] = []
@@ -562,8 +590,15 @@ struct ChatContent: View {
     }
     private var transcript: some View {
         VStack(spacing: 0) {
-            ChatActivityHeader(model: model, agentName: destination.botName)
-                .padding(.horizontal, chatGutter).frame(maxWidth: 840)
+            VStack(alignment: .leading, spacing: 0) {
+                if showsReadingTitle {
+                    Text(verbatim: destination.title).font(.headline)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader).accessibilityIdentifier("chatReadingTitle")
+                }
+                ChatActivityHeader(model: model, agentName: destination.botName)
+            }
+            .padding(.horizontal, chatGutter).frame(maxWidth: 840)
             TranscriptReader(model: model, spacing: 20, gutter: chatGutter, maxWidth: 840,
                              position: $reading, compact: compactJump) { turn in
                 TurnView(turn: turn, agentName: destination.botName, model: model)
@@ -663,7 +698,9 @@ struct ChatContent: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain).spatialHoverEffect().accessibilityLabel("Add attachment".localized)
-            TextField(AppLocalization.format("Message %@…", destination.botName), text: $model.draft, axis: .vertical)
+            let destinationLabel = AppLocalization.format("Message %@…", destination.botName)
+            TextField(compactJump && chatGutter == 16 ? "Message".localized : destinationLabel, text: $model.draft, axis: .vertical)
+                .accessibilityLabel(destinationLabel)
                 .font(.body).lineLimit(1...(compactJump ? 2 : 7)).padding(.vertical, 8).frame(minHeight: Theme.controlSize)
                 .focused($composerFocused).accessibilityIdentifier("messageComposer")
             if model.active {

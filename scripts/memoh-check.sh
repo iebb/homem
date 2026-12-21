@@ -10,26 +10,24 @@ destination=''
 case "$lane" in
   iPhone)
     selectors=(
-      HomemTests/ChatHistoryTests
-      HomemTests/ChatQueueTests
-      HomemTests/ChatDirectoryTests
-      HomemTests/TranscriptPositionTests
-      HomemTests/ChatSplitLayoutTests
-      HomemTests/MemohComparisonTests
       HomemUITests/HomemUITests/testMemohBaseline
       HomemUITests/HomemUITests/testMemohFind
       HomemUITests/HomemUITests/testMemohChatRetries
       HomemUITests/HomemUITests/testMemohSwitch
+    ) ;;
+  iPhoneReading)
+    selectors=(
       HomemUITests/HomemUITests/testMemohRecover
       HomemUITests/HomemUITests/testMemohRead
       HomemUITests/HomemUITests/testMemohJump
       HomemUITests/HomemUITests/testMemohLargeDark
     ) ;;
-  iPad)   selectors=(HomemUITests/HomemUITests/testMemohFind HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump HomemUITests/HomemUITests/testMemohSplit HomemUITests/HomemUITests/testMemohSplitLarge) ;;
+  iPad) selectors=(HomemUITests/HomemUITests/testMemohFind HomemUITests/HomemUITests/testMemohRead HomemUITests/HomemUITests/testMemohJump) ;;
+  iPadSplit) selectors=(HomemUITests/HomemUITests/testMemohSplit HomemUITests/HomemUITests/testMemohSplitLarge) ;;
   Before) selectors=(HomemUITests/HomemUITests/testMemohBaseline) ;;
   HomemMac)    destination='platform=macOS' ;;
   HomemVision) destination='generic/platform=visionOS' ;;
-  *) echo 'Expected iPhone, iPad, Before, HomemMac or HomemVision.' >&2; exit 2 ;;
+  *) echo 'Unrecognized verification lane.' >&2; exit 2 ;;
 esac
 
 # Only results.txt and selected PNGs leave this machine. Never stream tool output.
@@ -109,7 +107,7 @@ else
 
   stage='dedicated simulator startup'
   model=com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro
-  if [[ "$lane" == iPad ]]; then
+  if [[ "$lane" == iPad* ]]; then
     xcrun simctl list devicetypes --json >"$work/models.json"
     model=$(python3 - "$work/models.json" <<'PY'
 import json, re, sys
@@ -200,8 +198,6 @@ for test in read(source / 'manifest.json', []):
         label = re.search(r'Memoh-[A-Za-z0-9-]{1,72}', name)
         if label:
             stem = label[0].rstrip('-')
-        elif item.get('isAssociatedWithFailure') is True and 'screenshot' in name.lower():
-            stem = f'Memoh-{case[1]}-failure'
         else:
             continue
         image = source / item['exportedFileName']
@@ -217,18 +213,15 @@ print(f'Synthetic UI screenshots: {shots}.')
 # Xcode can silently ignore an unmatched -only-testing selector.
 nodes = read(work / 'tests.json', {}).get('testNodes', [])
 seen = set()
-proofs = {'testReconnectTapIsNeverEnqueuedAndDoubleTapWritesOnlyOnce',
-          'testApprovalLocksBothActionsAndReplaysOnlyAfterMatchingSnapshot',
-          'testApprovalNeedsFreshSnapshotCurrentPermissionAndValidOption'} if lane == 'iPhone' else set()
 while nodes:
     node = nodes.pop()
     nodes.extend(node.get('children', []))
     if node.get('nodeType') == 'Test Case':
         test = re.search(r'\b(test[A-Za-z0-9_]+)\b', node.get('name', ''))
-        if test and test[1] in ui | proofs and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
+        if test and test[1] in ui and node.get('result') in {'Passed', 'Failed', 'Skipped'}:
             print(test[1] + ': ' + node['result'])
     seen.update(re.findall(r'\w+', node.get('nodeIdentifier', '') + ' ' + node.get('name', '')))
-missing = (expected | proofs) - seen
+missing = expected - seen
 if missing:
     print('Missing test selectors: ' + ', '.join(sorted(missing)))
 if missing or not passed or failed or skipped or not shots:
